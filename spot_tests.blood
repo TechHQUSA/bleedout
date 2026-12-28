@@ -8,7 +8,7 @@ priv fn home_with(home: str, dirs: Vec<str>) -> Places needs { std.sys.Fs } fail
 
 /// Does what the background reader does, without starting the app again.
 priv fn read_all(p: Places, mut s: State) needs { std.sys.Fs } {
-    for i in 0..s.spots.len() { if s.spots[i].reach == .Reading { let dir = s.spots[i].path.clone(); s.take_spot(i, scan_answer(dir)) } }
+    for i in 0..s.spots.len() { if s.spots[i].reach == .Reading { let dir = s.spots[i].path.clone(); s.take_spot(i, scan_answer(dir, s.spots[i].deep, p.home)) } }
 }
 
 priv fn verdict_of(s: State, path: str) -> Option<Verdict> {
@@ -248,4 +248,138 @@ test "of two copies, the one already in its folder stays" {
     let g = s.find_copies()
     assert g.len() == 1 && g[0].keep == 1
     assert s.copy_note(0) == "Same as a (final).stl in prints"
+}
+
+test "subfolders skip apps, libraries, code projects, links and hidden folders" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cull")?
+        let raw = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = std.sys.Fs.resolve(raw)?
+        let p = home_with(home, ["Downloads", "cache", "Work/a/b", "Work/Tool.app/Contents", "Work/Pics.photoslibrary/originals", "Work/site/.git", "Work/site/src", "Work/node_modules/x", "Work/.secret", "Work/Cull Trash", "Work/robot", "Outside"])?
+        for f in ["Work/top.txt", "Work/a/one.txt", "Work/a/b/two\tparts.txt", "Work/Tool.app/Contents/no1.txt", "Work/Pics.photoslibrary/originals/no2.jpg", "Work/site/no3.txt", "Work/site/src/no4.txt", "Work/node_modules/x/no5.js", "Work/.secret/no6.txt", "Work/Cull Trash/no7.txt", "Work/robot/platformio.ini", "Work/robot/no8.txt", "Outside/no9.txt"] {
+            std.sys.write_text("$home/$f", "text of $f")?
+        }
+        std.sys.Fs.symlink("$home/Outside", "$home/Work/link")?
+        let s = load(p)
+        let c = ui.Cmds.new<Msg>()
+        add_folder(p, mut s, "$home/Work")
+        read_all(p, mut s)
+        assert s.left() == 1
+        on(mut s, .Deep { slot: 0 }, mut c)
+        assert s.reading()
+        read_all(p, mut s)
+        assert s.left() == 3 && s.spots[0].count == 3 && s.spots[0].reach == .Ready
+        assert verdict_of(s, "$home/Work/a/b/two\tparts.txt") is .Some(_)
+        for it in s.items { assert !it.name.starts_with("no") && unchanged(it) }
+        // The switch is remembered, and turning it off leaves only the loose file.
+        assert save_settings(p, s) && load(p).spots[0].deep
+        for it in mut s.items { it.verdict = .Cut }
+        on(mut s, .Deep { slot: 0 }, mut c)
+        assert s.count(.Cut) == 1 && s.spots[0].count == 1 && s.spots[0].reach == .Ready
+        // Choices made inside come back when it is on again.
+        on(mut s, .Deep { slot: 0 }, mut c)
+        read_all(p, mut s)
+        assert s.count(.Cut) == 3
+    }
+}
+
+test "Downloads can include its subfolders, and its files keep their filter" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cull")?
+        let raw = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = std.sys.Fs.resolve(raw)?
+        let p = home_with(home, ["Downloads/unzipped", "cache"])?
+        std.sys.write_text("$home/Downloads/a.zip", "aaa")?
+        std.sys.write_text("$home/Downloads/unzipped/b.stl", "bbbb")?
+        let s = load(p)
+        let c = ui.Cmds.new<Msg>()
+        on(mut s, .DeepDownloads, mut c)
+        read_all(p, mut s)
+        assert s.left() == 2 && !s.has_added()
+        s.filter = .Downloads
+        s.rebuild_queue()
+        assert s.left() == 2 && place_name(s.items[0]) == "Download" && place_name(s.items[1]) == "unzipped"
+        assert save_settings(p, s)
+        let again = load(p)
+        read_all(p, mut again)
+        assert again.left() == 2
+        on(mut again, .DeepDownloads, mut c)
+        assert again.left() == 1 && again.spots.is_empty() && again.items[0].name == "a.zip"
+    }
+}
+
+test "a full read of one folder keeps choices for a drive that is away" {
+    let s = State {}
+    s.spots = [Spot { path: "/w", deep: true }, Spot { path: "/w/drive", reach: .Missing }]
+    s.parked = "cut\t5\t1\t/w/drive/x.zip\nkeep\t5\t1\t/w/gone.zip\n"
+    s.take_spot(0, "ready\n3\t1\t9\tsub/here.txt\n")
+    assert s.parked == "cut\t5\t1\t/w/drive/x.zip\n"
+    // When only part could be read, nothing is forgotten.
+    s.parked = "keep\t5\t1\t/w/unread/y.zip\n"
+    s.take_spot(0, "partly\n")
+    assert s.parked.contains("y.zip") && s.spots[0].reach == .Partly
+}
+
+test "overlapping folders never show a file twice, and removing one leaves the other's files" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cull")?
+        let raw = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = std.sys.Fs.resolve(raw)?
+        let p = home_with(home, ["Downloads", "Work/in", "cache"])?
+        std.sys.write_text("$home/Work/a.txt", "aaa")?
+        std.sys.write_text("$home/Work/in/b.txt", "bbbb")?
+        let s = load(p)
+        add_folder(p, mut s, "$home/Work")
+        add_folder(p, mut s, "$home/Work/in")
+        s.set_deep(0, true)
+        read_all(p, mut s)
+        assert s.left() == 2
+        s.drop_spot(0)
+        assert s.left() == 1 && verdict_of(s, "$home/Work/in/b.txt") is .Some(_)
+    }
+}
+
+test "Cull Trash sits in the added folder and remembers the subfolder" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cull")?
+        let raw = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = std.sys.Fs.resolve(raw)?
+        let p = home_with(home, ["Downloads", "Share/a [1]/b", "Prints", "cache"])?
+        std.sys.write_text("$home/Share/a [1]/b/x.zip", "deep one")?
+        std.sys.write_text("$home/Share/a [1]/part.stl", "model")?
+        std.sys.write_text("$home/Share/x.zip", "loose one")?
+        let s = load(p)
+        s.set_dest("stl", "$home/Prints")
+        add_folder(p, mut s, "$home/Share")
+        s.set_deep(0, true)
+        read_all(p, mut s)
+        for it in mut s.items { it.verdict = if it.name == "part.stl" { .Keep } else { .Cut } }
+        finish_all(p, mut s)
+        assert s.aside == 3 && s.skipped.is_empty() && s.aside_in.len() == 1
+        assert std.sys.Fs.read_text("$home/Share/Cull Trash/a [1]/b/x.zip")? == "deep one"
+        assert std.sys.Fs.read_text("$home/Share/Cull Trash/a [1]/part.stl")? == "model"
+        assert std.sys.Fs.read_text("$home/Share/Cull Trash/x.zip")? == "loose one"
+        assert !std.sys.Fs.exists("$home/Share/a [1]/b/Cull Trash")?
+    }
+}
+
+test "nothing from an encrypted vault or a backup store ever shows, even when picked directly" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cull")?
+        let raw = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = std.sys.Fs.resolve(raw)?
+        let p = home_with(home, ["Downloads", "cache", "Work/vault/d/AB/XYZ", "Work/backup/data/00", "Work/backup/snapshots", "Work/bare.d/objects", "Work/bare.d/refs", "Work/scripts/lib"])?
+        for f in ["Work/ok.txt", "Work/vault/masterkey.cryptomator", "Work/vault/IMPORTANT.rtf", "Work/vault/d/AB/XYZ/piece.c9r", "Work/vault/d/AB/XYZ/other.txt", "Work/backup/config", "Work/backup/data/00/chunk", "Work/bare.d/HEAD", "Work/bare.d/objects/pack", "Work/scripts/a.py", "Work/scripts/b.ahk", "Work/scripts/c.java", "Work/scripts/lib/readme.txt"] {
+            std.sys.write_text("$home/$f", "text of $f")?
+        }
+        assert std.text.count(scan_answer("$home/Work", true, home), "\n") == 2
+        assert scan_answer("$home/Work", true, home).contains("\tok.txt\n")
+        for deep in [false, true] { assert scan_answer("$home/Work/vault", deep, home) == "ready\n" && scan_answer("$home/Work/backup", deep, home) == "ready\n" }
+        assert !scan_answer("$home/Work/vault/d/AB/XYZ", true, home).contains("piece")
+    }
 }

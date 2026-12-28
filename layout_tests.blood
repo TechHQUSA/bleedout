@@ -65,7 +65,8 @@ priv fn screens() -> Vec<State> {
     let wide = crowded()
     let long = "/Volumes/3D/Some Quite Long Folder Name That Goes On/And Another Very Long One Inside It For Good Measure"
     for i in 0..wide.items.len() { if i % 4 == 3 || i % 5 == 0 { let it = wide.items[i].clone(); it.path = "$long/${it.name}"; it.added = true; it.source = .Folder; wide.items[i] = move it } }
-    wide.spots = [Spot { path: long.clone(), reach: .Ready }, Spot { path: "/Volumes/Photography", reach: .Missing }, Spot { path: "/Users/me/Documents", reach: .Blocked }, Spot { path: "/Volumes/Adrian", reach: .Slow }, Spot { path: "/a/b" }]
+    wide.spots = [Spot { path: long.clone(), reach: .Ready }, Spot { path: "/Volumes/Photography", reach: .Missing }, Spot { path: "/Users/me/Documents", reach: .Blocked }, Spot { path: "/Volumes/Adrian", reach: .Slow }, Spot { path: "/a/b" }, Spot { path: "/dl", deep: true, reach: .Partly }, Spot { path: "/Volumes/Photography/$long", deep: true, reach: .Partly }]
+    wide.downloads = "/dl"
     wide.mover.total = 1231
     wide.mover.moved = 1128
     wide.mover.waiting = [Move { item: wide.items[0].clone(), dest: "/x" }]

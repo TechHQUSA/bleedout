@@ -130,7 +130,7 @@ priv fn draw_swipe(s: State, mut v: ui.View<Msg>) {
             filter_button(mut v, s, "all", "All", .All)
             filter_button(mut v, s, "shots", "Screenshots", .Screenshots)
             filter_button(mut v, s, "downs", "Downloads", .Downloads)
-            if !s.spots.is_empty() { filter_button(mut v, s, "added", "Folders", .Folders) }
+            if s.has_added() { filter_button(mut v, s, "added", "Folders", .Folders) }
         }
         v.row("end", ui.Box { align: .Center, justify: .End, gap: 8.0 }) { mut v =>
             v.button_styled("folders", "Settings", v.style(button_style(LINE, LINE_HI)), .Folders)
@@ -329,34 +329,56 @@ priv fn draw_spots(s: State, wide: u64, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { bg: .Some(rgb(CARD)), radius: 10.0, pad: ui.Insets.xy(16.0, 10.0) })
     let line = ui.Box { h: .Fixed { pt: 60.0 }, align: .Center, gap: 12.0, style: st }
     v.row("spots-head", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-        section(mut v, "scan", "Folders to scan", if s.note.is_empty() { "Cull shows the loose files in each folder. Folders inside are left alone." } else { s.note.clone() })
+        section(mut v, "scan", "Folders to scan", if s.note.is_empty() { "Turn on Subfolders to look inside folders too. Apps, libraries, code projects and encrypted vaults are skipped." } else { s.note.clone() })
         v.button_styled("add", "Add folder", v.style(button_style(BONE, BONE_HI)), .AddSpot)
     }
+    let down: Option<Spot> = .None
+    for sp in s.spots { if sp.path == s.downloads { down = .Some(sp.clone()) } }
     v.row("fixed", line) { mut v =>
         v.col("words", ui.Box { gap: 3.0 }) { mut v =>
             v.text("k", "Downloads and screenshots", v.style(type_style(14.0, ui.FACE_SEMIBOLD, TEXT)))
             v.text("n", "Always included", v.style(type_style(12.0, ui.FACE_REGULAR, SOFT)))
         }
+        if down is .Some(sp) { spot_word(sp, mut v) }
+        deep_button(down is .Some(_), .DeepDownloads, mut v)
+        // Holds the place of Remove, so the buttons line up.
+        v.row("gap", ui.Box { w: .Fixed { pt: 90.0 } }) { mut v => }
     }
     for i in 0..s.spots.len() {
         let sp = s.spots[i]
-        let word = match sp.reach {
-            .Reading => "Reading"
-            .Ready => files(sp.count)
-            .Missing => "Not connected"
-            .Blocked => "macOS blocked it"
-            .Slow => "No answer"
-        }
-        let bad = sp.reach == .Missing || sp.reach == .Blocked || sp.reach == .Slow
+        if sp.path == s.downloads { continue }
         v.row("spot$i", line) { mut v =>
             v.col("words", ui.Box { gap: 3.0 }) { mut v =>
                 v.text("k", shorten(folder_name(sp.path), wide), v.style(type_style(14.0, ui.FACE_SEMIBOLD, TEXT)))
                 v.text("n", shorten(sp.path, wide), v.style(type_style(12.0, ui.FACE_REGULAR, SOFT)))
             }
-            v.text("s", word, v.style(type_style(13.0, ui.FACE_MEDIUM, if bad { RED_TEXT } else { SOFT })))
-            if bad { v.button_styled("again", "Try again", v.style(button_style(LINE, LINE_HI)), .RetrySpot { slot: i }) }
-            v.button_styled("drop", "Remove", v.style(button_style(LINE, LINE_HI)), .DropSpot { slot: i })
+            spot_word(sp, mut v)
+            if sp.reach == .Missing || sp.reach == .Blocked || sp.reach == .Slow { v.button_styled("again", "Try again", v.style(button_style(LINE, LINE_HI)), .RetrySpot { slot: i }) }
+            deep_button(sp.deep, .Deep { slot: i }, mut v)
+            v.row("end", ui.Box { w: .Fixed { pt: 90.0 }, justify: .End }) { mut v =>
+                v.button_styled("drop", "Remove", v.style(button_style(LINE, LINE_HI)), .DropSpot { slot: i })
+            }
         }
+    }
+}
+
+priv fn spot_word(sp: Spot, mut v: ui.View<Msg>) {
+    let word = match sp.reach {
+        .Reading => "Reading"
+        .Ready => files(sp.count)
+        .Partly => "${files(sp.count)}, not all read"
+        .Missing => "Not connected"
+        .Blocked => "macOS blocked it"
+        .Slow => "No answer"
+    }
+    let calm = sp.reach == .Reading || sp.reach == .Ready
+    v.text("s", word, v.style(type_style(13.0, ui.FACE_MEDIUM, if calm { SOFT } else { RED_TEXT })))
+}
+
+/// A fixed width, so nothing moves when the tick appears.
+priv fn deep_button(on: bool, msg: Msg, mut v: ui.View<Msg>) {
+    v.row("deep", ui.Box { w: .Fixed { pt: 128.0 }, justify: .End }) { mut v =>
+        v.button_styled("b", if on { "✓ Subfolders" } else { "Subfolders" }, v.style(if on { button_style(BONE, BONE_HI) } else { button_style(LINE, LINE_HI) }), msg)
     }
 }
 
@@ -370,7 +392,7 @@ priv fn draw_folders(s: State, mut v: ui.View<Msg>) {
     }
     let wide = ((v.width() - 460.0) / 7.5).to_u64()
     v.scroll("types", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(22.0, 8.0) }) { mut v =>
-        draw_spots(s, wide, mut v)
+        draw_spots(s, ((v.width() - 620.0) / 8.0).to_u64(), mut v)
         section(mut v, "kept", "Where kept files go", "Files you keep move to the folder for their type when you finish.")
         for i in 0..s.types.len() {
             let t = s.types[i]
@@ -418,7 +440,8 @@ priv fn draw_done(s: State, mut v: ui.View<Msg>) {
     let small = v.style(ui.Style { text_align: .Some(.Center), ..type_style(13.0, ui.FACE_REGULAR, SOFT) })
     v.col("done", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0, pad: ui.Insets.xy(80.0, 0.0) }) { mut v =>
         if s.screen == .Finishing {
-            message(mut v, "Moving ${files(s.trashed + s.to_trash.len())} to the Trash", "${s.trashed} done")
+            let done = s.trashed + s.aside - s.mover.aside
+            message(mut v, "Moving ${files(done + s.to_trash.len())} to the Trash", "$done done")
             return
         }
         let m = s.mover

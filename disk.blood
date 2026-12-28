@@ -50,6 +50,7 @@ priv fn scan_dir(mut out: Vec<Item>, dir: str, only_screenshots: bool) needs { s
 /// Loose files in Downloads, plus screenshots on the Desktop. Folders and other Desktop files stay out.
 pub fn load(p: Places) -> State needs { std.sys.Fs } {
     let s = State {}
+    s.downloads = "${p.home}/Downloads"
     // Folders that could be read. Saved choices for the others wait, so nothing is forgotten.
     let read: Vec<str> = ["${p.home}/Downloads"]
     let read_shots: Vec<str> = ["${p.home}/Desktop"]
@@ -72,25 +73,99 @@ pub fn load(p: Places) -> State needs { std.sys.Fs } {
     s
 }
 
-/// Reads one folder for `Cull --scan`. The first line says how it went.
-pub fn scan_answer(dir: str) -> str needs { std.sys.Fs } {
-    if !(std.sys.Fs.exists(dir) ?? true) { return "missing\n" }
-    let found: Vec<Item> = []
-    scan_dir(mut found, dir, false) catch { std.sys.IoError { .. } => return "blocked\n" }
-    let out: str = "ready\n"
-    for it in found { if !it.name.contains("\n") { out.push("${it.size}\t${it.mtime}\t${it.inode}\t${it.name}\n") } }
-    out
+/// More files than this makes a pile nobody can finish.
+const MOST_FILES: u64 = 20_000
+/// Stop looking after this long, and show what was found.
+const SCAN_NS: u64 = 90_000_000_000
+
+/// Folders that look like one file in Finder, or belong to an app. Taking a file out would break them.
+priv fn is_package(name: str) -> bool {
+    let e = ext_of(name)
+    let packages = "|app|appex|bundle|framework|xcframework|plugin|kext|lproj|dsym|xcodeproj|xcworkspace|xcassets|playground|photoslibrary|photolibrary|aplibrary|musiclibrary|tvlibrary|imovielibrary|fcpbundle|lrdata|lrlibrary|logicx|band|rtfd|key|pages|numbers|sparsebundle|backupbundle|utm|pvm|vmwarevm|workflow|component|vst|vst3|docset|download|prefpane|scptd|pkg|mpkg|noindex|c9r|c9s|"
+    !e.is_empty() && packages.contains("|$e|")
 }
 
-/// `Cull --scan DIR OUT`. Returns `.None` when these arguments are not for the reader.
+/// Folders inside the chosen one that are never opened.
+priv fn off_limits(dir: str, name: str, home: str) -> bool {
+    if name.starts_with(".") || name == "node_modules" || name == "Cull Trash" || name == "__pycache__" || name == "venv" || is_package(name) { return true }
+    let path = std.path.join(dir, name)
+    path == "$home/Library" || (dir == "/" && name != "Users" && name != "home")
+}
+
+/// True for an encrypted vault or a backup store. Every file in it is a piece of something else, so losing one can
+/// damage the whole. Cull shows nothing from these, even when you pick one yourself.
+priv fn is_sealed(found: Vec<std.sys.DirEntry>) -> bool {
+    let parts: Set<str> = Set.new()
+    for e in found { let _ = parts.insert(e.name.clone()) }
+    for m in ["masterkey.cryptomator", "vault.cryptomator", "gocryptfs.conf", "gocryptfs.diriv", ".encfs6.xml", "cryfs.config"] { if parts.contains(m) { return true } }
+    // Restic and Borg backups, then bare Git stores.
+    (parts.contains("config") && parts.contains("data") && (parts.contains("snapshots") || parts.contains("nonce")))
+        || (parts.contains("HEAD") && parts.contains("objects") && parts.contains("refs"))
+}
+
+/// True for a code project. Its files belong together, even when they look like copies.
+priv fn is_project(found: Vec<std.sys.DirEntry>) -> bool {
+    let marks = "|.git|.hg|.svn|package.json|cargo.toml|pyproject.toml|requirements.txt|go.mod|makefile|cmakelists.txt|platformio.ini|composer.json|gemfile|pom.xml|build.gradle|package.swift|package.blood|"
+    let built = "|xcodeproj|sln|csproj|swiftmodule|pcm|"
+    let source = "|java|kt|py|c|cc|cpp|h|hpp|m|swift|rs|go|js|jsx|ts|tsx|vue|cs|rb|php|lua|ahk|blood|"
+    let n: u64 = 0
+    for e in found {
+        let x = ext_of(e.name)
+        if marks.contains("|${std.text.lower(e.name)}|") || (!x.is_empty() && built.contains("|$x|")) { return true }
+        if e.kind is .File && !x.is_empty() && source.contains("|$x|") { n += 1 }
+    }
+    // Many projects have no project file. A few source files together are enough of a sign.
+    n >= 3
+}
+
+/// Reads one folder for `Cull --scan`. The first line says how it went: "partly" means some of it couldn't be read,
+/// or there was too much. `deep` opens the folders inside, but never links, apps, libraries or code projects.
+pub fn scan_answer(dir: str, deep: bool, home: str) -> str needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(dir) ?? true) { return "missing\n" }
+    let started = std.perf.now_ns()
+    let whole = true
+    let count: u64 = 0
+    let lines: str = ""
+    let todo: Vec<str> = [""]
+    let at: u64 = 0
+    while at < todo.len() {
+        let rel = todo[at].clone()
+        at += 1
+        let here = if rel.is_empty() { dir.clone() } else { std.path.join(dir, rel) }
+        let found = std.sys.Fs.list(here) catch { std.sys.IoError { .. } => {
+            if rel.is_empty() { return "blocked\n" }
+            whole = false
+            continue
+        } }
+        if is_sealed(found) || (!rel.is_empty() && is_project(found)) { continue }
+        for e in found {
+            if count >= MOST_FILES || std.perf.now_ns() - started > SCAN_NS { whole = false; break }
+            if e.name.contains("\n") { continue }
+            let inside = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+            if e.kind is .Dir {
+                if deep && !off_limits(here, e.name, home) { todo.push(inside) }
+                continue
+            }
+            if !(e.kind is .File) || e.hidden || !is_candidate(e.name) { continue }
+            let st = std.sys.Fs.stat(std.path.join(dir, inside)) catch { std.sys.IoError { .. } => continue }
+            lines.push("${st.len}\t${st.modified.ns}\t${st.inode}\t$inside\n")
+            count += 1
+        }
+        if count >= MOST_FILES || std.perf.now_ns() - started > SCAN_NS { whole = whole && at >= todo.len(); break }
+    }
+    "${if whole { "ready" } else { "partly" }}\n$lines"
+}
+
+/// `Cull --scan DIR OUT [deep]`. Returns `.None` when these arguments are not for the reader.
 pub fn scan_cli() -> Option<u8> needs { std.sys.Env, std.sys.Fs } {
     let a = std.os.args()
-    if a.len() != 3 || a[0] != "--scan" { return .None }
-    if (try std.sys.write_text(a[2], scan_answer(a[1]))).is_ok() { .Some(0) } else { .Some(1) }
+    if a.len() < 3 || a.len() > 4 || a[0] != "--scan" { return .None }
+    let text = scan_answer(a[1], a.len() == 4 && a[3] == "deep", std.sys.Env.var("HOME") ?? "/")
+    if (try std.sys.write_text(a[2], text)).is_ok() { .Some(0) } else { .Some(1) }
 }
 
 /// The answer appears under its final name only when it is complete. The time limit leaves room to answer a macOS question.
-const SCAN_SH: str = r#"( if /usr/bin/perl -e 'alarm 120; exec @ARGV' "$1" --scan "$2" "$3.part"; then mv "$3.part" "$3"; else echo slow > "$3.part"; mv "$3.part" "$3"; fi ) </dev/null >/dev/null 2>&1 &"#
+const SCAN_SH: str = r#"( if /usr/bin/perl -e 'alarm 150; exec @ARGV' "$1" --scan "$2" "$3.part" "$4"; then mv "$3.part" "$3"; else echo slow > "$3.part"; mv "$3.part" "$3"; fi ) </dev/null >/dev/null 2>&1 &"#
 
 /// Reads added folders in the background, because a network folder can take seconds. Returns true when one arrived.
 /// Nothing arrives while you review or finish: a file must not join a list you have already checked.
@@ -101,7 +176,7 @@ pub fn spot_step(p: Places, mut s: State) -> bool needs { std.sys.Fs, std.sys.Pr
         if s.spots[i].reach != .Reading { continue }
         if s.spots[i].answer.is_empty() {
             s.spots[i].answer = next_answer(p, mut s, "scan")
-            background(["-c", SCAN_SH.clone(), "sh", p.exe.clone(), s.spots[i].path.clone(), s.spots[i].answer.clone()])
+            background(["-c", SCAN_SH.clone(), "sh", p.exe.clone(), s.spots[i].path.clone(), s.spots[i].answer.clone(), if s.spots[i].deep { "deep" } else { "loose" }])
         } else if std.sys.Fs.exists(s.spots[i].answer) ?? false {
             let file = s.spots[i].answer.clone()
             s.take_spot(i, std.sys.Fs.read_text(file) ?? "")
@@ -171,7 +246,7 @@ pub fn start_copy_scan(p: Places, mut s: State) -> bool needs { std.sys.Fs, std.
     let list = s.suspects()
     s.copies_answer = next_answer(p, mut s, "copies")
     if list.is_empty() || !(try std.sys.write_text("${s.copies_answer}.list", list)).is_ok() { return false }
-    background(["-c", r#"( if "$1" --copies "$2.list" "$2.part"; then mv "$2.part" "$2"; else : > "$2.none"; fi ) </dev/null >/dev/null 2>&1 &"#, "sh", p.exe.clone(), s.copies_answer.clone()])
+    background(["-c", r#"( if /usr/bin/perl -e 'alarm 900; exec @ARGV' "$1" --copies "$2.list" "$2.part"; then mv "$2.part" "$2"; else : > "$2.none"; fi ) </dev/null >/dev/null 2>&1 &"#, "sh", p.exe.clone(), s.copies_answer.clone()])
     true
 }
 
@@ -183,20 +258,30 @@ pub fn take_copies(mut s: State) -> bool needs { std.sys.Fs } {
     true
 }
 
+priv fn head_of(bytes: [u8]) -> u64 {
+    let h = std.hash.WyHash.new(0)
+    h.update(bytes[0..std.num.min<u64>(4096, bytes.len())])
+    h.finish()
+}
+
 /// Groups files whose contents match, comparing every byte. Different sizes are never compared,
 /// and a comparison stops at the first difference.
 pub fn group_copies(paths: Vec<str>) -> str needs { std.sys.Fs } {
     let same_as: Vec<u64> = []
     let sizes: Vec<u64> = []
     let twins: Vec<bool> = []
+    let heads: Vec<u64> = []
     for i in 0..paths.len() {
         same_as.push(i)
         sizes.push(0)
         twins.push(false)
+        heads.push(0)
         let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(paths[i])) catch { std.sys.IoError { .. } => continue }
         sizes[i] = map.view_of().len()
+        // The start of each file is read once. Only files that begin alike are opened again and compared in full.
+        heads[i] = head_of(map.view_of())
         for j in 0..i {
-            if same_as[j] != j || sizes[j] != sizes[i] || sizes[i] == 0 { continue }
+            if sizes[j] != sizes[i] || heads[j] != heads[i] || same_as[j] != j || sizes[i] == 0 { continue }
             let other = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(paths[j])) catch { std.sys.IoError { .. } => continue }
             let equal = std.bytes.eq(map.view_of(), other.view_of())
             let _ = try other.close()
@@ -237,21 +322,28 @@ priv fn to_trash_now(p: Places, s: State, batch: Vec<u64>) needs { std.sys.Proce
 }
 
 /// Network folders have no Trash, and macOS refuses to trash files there. Cull never deletes, so it moves them to a
-/// folder named "Cull Trash" next to them. `aside` never overwrites.
+/// folder named "Cull Trash" inside the folder you added, keeping the subfolder they came from. `aside FILE FOLDER` never overwrites.
 const ASIDE_FN: str = r#"aside() {
-  a="${1%/*}/Cull Trash"; n="${1##*/}"
+  r="${1#"$2"/}"; n="${1##*/}"; a="$2/Cull Trash"
+  case "$r" in */*) a="$a/${r%/*}";; esac
   mkdir -p "$a" || return
   case "$n" in *.*) b="${n%.*}"; e=".${n##*.}";; *) b="$n"; e="";; esac
   k=1; c="$a/$n"; while [ -e "$c" ]; do k=$((k+1)); c="$a/$b $k$e"; done
   mv -n "$1" "$c"
 }"#
 
-const ASIDE_ALL: str = r#"for f in "$@"; do aside "$f"; done"#
+const ASIDE_ALL: str = r#"while [ $# -gt 1 ]; do aside "$1" "$2"; shift 2; done"#
+
+/// The folder that gets the "Cull Trash" for this file.
+priv fn State.trash_home(s: State, path: str) -> str {
+    let h = s.home_of(path)
+    if h.is_empty() { parent_of(path) } else { h }
+}
 
 priv fn count_aside(mut s: State, it: Item) {
     s.aside += 1
     s.aside_bytes += it.size
-    let dir = parent_of(it.path)
+    let dir = s.trash_home(it.path)
     if !s.aside_in.contains(dir) { s.aside_in.push(dir) }
 }
 
@@ -276,7 +368,7 @@ pub fn trash_some(p: Places, mut s: State, limit: u64) needs { std.sys.Fs, std.s
     for ix in batch { if s.items[ix].added && (std.sys.Fs.exists(s.items[ix].path) ?? false) { refused.push(s.items[ix].path.clone()) } }
     if !refused.is_empty() {
         let args: Vec<str> = ["-c", "$ASIDE_FN\n$ASIDE_ALL", "sh"]
-        for r in refused { args.push(r.clone()) }
+        for r in refused { args.push(r.clone()); args.push(s.trash_home(r)) }
         background(args)
     }
     for ix in batch {
@@ -325,7 +417,7 @@ fi
 rm -f "$t"; say "$r $c"
 ) </dev/null >/dev/null 2>&1 &"#
 
-const TRASH_SH: str = r#"( "$2" "$1"; w=done; if [ -e "$1" ] && [ "$4" = added ]; then aside "$1"; w=aside; fi; echo $w > "$3.tmp" && mv "$3.tmp" "$3" ) </dev/null >/dev/null 2>&1 &"#
+const TRASH_SH: str = r#"( "$2" "$1"; w=done; if [ -e "$1" ] && [ -n "$4" ]; then aside "$1" "$4"; w=aside; fi; echo $w > "$3.tmp" && mv "$3.tmp" "$3" ) </dev/null >/dev/null 2>&1 &"#
 
 priv fn background(args: Vec<str>) needs { std.sys.Process } {
     let c = std.sys.command("/bin/sh")
@@ -341,7 +433,7 @@ priv fn stay(mut s: State, m: Move) {
 
 /// True for a folder whose files Cull will read again next time.
 priv fn State.reads(s: State, p: Places, dir: str) -> bool {
-    for sp in s.spots { if sp.path == dir { return true } }
+    if !s.home_of("$dir/x").is_empty() { return true }
     dir == "${p.home}/Downloads" || dir == "${p.home}/Desktop" || dir == "${p.home}/Pictures/Screenshots"
 }
 
@@ -377,7 +469,7 @@ pub fn move_step(p: Places, mut s: State) -> bool needs { std.sys.Fs, std.sys.Pr
             }
         } else if said.starts_with("ok") && unchanged(lane.job.item) {
             // The copy is proven good, so the original can go to the Trash.
-            background(["-c", "$ASIDE_FN\n$TRASH_SH", "sh", lane.job.item.path.clone(), p.trash.clone(), lane.status.clone(), if lane.job.item.added { "added" } else { "" }])
+            background(["-c", "$ASIDE_FN\n$TRASH_SH", "sh", lane.job.item.path.clone(), p.trash.clone(), lane.status.clone(), if lane.job.item.added { s.trash_home(lane.job.item.path) } else { "" }])
             still.push(Lane { job: lane.job.clone(), status: lane.status.clone(), trashing: true, landed: if said.len() > 4 { said[3..said.len() - 1].clone() } else { "" } })
         } else {
             stay(mut s, lane.job)
@@ -460,7 +552,7 @@ pub fn add_folder(p: Places, mut s: State, chosen: str) needs { std.sys.Fs } {
     if path.len() > 1 && path.ends_with("/") { path = path[0..path.len() - 1].clone() }
     let downloads = "${p.home}/Downloads"
     if path == (std.sys.Fs.resolve(downloads) ?? downloads.clone()) || !path.starts_with("/") || path.contains("\n") {
-        s.note = if path.contains("\n") { "Cull can't use a folder with a line break in its name." } else { "Downloads is always included." }
+        s.note = if path.contains("\n") { "Cull can't use a folder with a line break in its name." } else { "Downloads is always included. Use the button on its row for its subfolders." }
         return
     }
     if !s.add_spot(path) { s.note = "${shorten(folder_name(path), 40)} is already on the list." }

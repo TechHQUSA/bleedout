@@ -43,11 +43,13 @@ pub struct TypeRow { pub key: str, pub count: u64, pub bytes: u64 }
 
 /// What came back when Cull tried to read a folder you added.
 @derive(Copy, Eq)
-pub enum Reach { Reading, Ready, Missing, Blocked, Slow }
+pub enum Reach { Reading, Ready, Partly, Missing, Blocked, Slow }
 
-/// A folder you added. Only the loose files in it count, not the folders inside.
+/// A folder Cull reads in the background. `deep` includes the folders inside it.
+/// Downloads is one of these only while its subfolders are on.
 pub struct Spot {
     pub path: str
+    pub deep: bool = false
     pub reach: Reach = .Reading
     /// Where the background reader answers. Empty until it has started.
     pub answer: str = ""
@@ -122,6 +124,8 @@ pub struct State {
     pub mover: Mover = Mover {}
     pub settings_unsaved: bool = false
     pub spots: Vec<Spot> = []
+    /// Where Downloads is, so its files keep their own filter.
+    pub downloads: str = ""
     /// One line on the Settings screen about the last folder you tried to add.
     pub note: str = ""
     /// Saved choices for files that aren't loaded, such as those on a drive that isn't plugged in.
@@ -169,6 +173,8 @@ pub enum Msg {
     AddSpot
     DropSpot { slot: u64 }
     RetrySpot { slot: u64 }
+    Deep { slot: u64 }
+    DeepDownloads
     OpenTrash
     Recheck
     Progress
@@ -192,7 +198,7 @@ pub fn is_candidate(name: str) -> bool {
     if name.is_empty() || name.starts_with(".") { return false }
     let n = std.text.lower(name)
     if n == "icon\r" || n == "thumbs.db" || n == "desktop.ini" { return false }
-    !(n.ends_with(".crdownload") || n.ends_with(".download") || n.ends_with(".part"))
+    !(n.ends_with(".c9r") || n.ends_with(".c9s") || n.ends_with(".crdownload") || n.ends_with(".download") || n.ends_with(".part"))
 }
 
 /// The extension in lower case, without the dot.
@@ -243,7 +249,7 @@ pub fn parent_of(path: str) -> str { std.path.parent(path) ?? "" }
 pub fn place_name(it: Item) -> str {
     match it.source {
         .Screenshots => "Screenshot"
-        .Downloads => "Download"
+        .Downloads => if it.added { shorten(folder_name(parent_of(it.path)), 24) } else { "Download" }
         .Folder => shorten(folder_name(parent_of(it.path)), 24)
     }
 }
@@ -412,8 +418,7 @@ priv fn State.list_types(mut s: State) {
     for sp in mut s.spots { sp.count = 0 }
     for it in s.items {
         if it.gone || s.spots.is_empty() { continue }
-        let dir = parent_of(it.path)
-        for sp in mut s.spots { if sp.path == dir { sp.count += 1; break } }
+        for sp in mut s.spots { if sp.covers(it.path) { sp.count += 1 } }
     }
 }
 
@@ -649,6 +654,12 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .AddSpot => s.jobs.push(.AddSpot)
         .DropSpot { slot } => if slot < s.spots.len() { s.drop_spot(slot) }
         .RetrySpot { slot } => if slot < s.spots.len() && s.spots[slot].reach != .Ready { s.spots[slot].reach = .Reading; s.spots[slot].answer = "" }
+        .Deep { slot } => if slot < s.spots.len() { s.set_deep(slot, !s.spots[slot].deep) }
+        .DeepDownloads => {
+            let on: Option<u64> = .None
+            for i in 0..s.spots.len() { if s.spots[i].path == s.downloads { on = .Some(i) } }
+            if on is .Some(i) { s.drop_spot(i) } else if s.add_spot(s.downloads.clone()) { s.set_deep(s.spots.len() - 1, true) }
+        }
         .Back => {
             // You have read the report, so problems stop showing on the main screen.
             if s.screen == .Done && !s.mover.running() { s.mover.stuck = []; s.mover.offline = [] }
@@ -754,6 +765,45 @@ pub fn State.forget_missing(mut s: State, read: Vec<str>, read_shots: Vec<str>) 
     }
 }
 
+pub fn Spot.covers(sp: Spot, path: str) -> bool {
+    if parent_of(path) == sp.path { return true }
+    sp.deep && path.starts_with(if sp.path == "/" { "/" } else { "${sp.path}/" })
+}
+
+/// The added folder a file belongs to, or "".
+pub fn State.home_of(s: State, path: str) -> str {
+    for sp in s.spots { if sp.covers(path) { return sp.path.clone() } }
+    ""
+}
+
+/// Folders you added yourself, without Downloads.
+pub fn State.has_added(s: State) -> bool {
+    for sp in s.spots { if sp.path != s.downloads { return true } }
+    false
+}
+
+/// Turns the folders inside on or off. On reads the folder again; off only takes those files out of the pile.
+pub fn State.set_deep(mut s: State, slot: u64, on: bool) {
+    s.spots[slot].deep = on
+    if on || s.spots[slot].reach == .Reading { s.spots[slot].reach = .Reading; s.spots[slot].answer = "" }
+    else if s.spots[slot].reach == .Partly { s.spots[slot].reach = .Ready }
+    s.settings_unsaved = true
+    if !on { s.let_go() }
+    s.list_types()
+}
+
+/// Drops waiting choices for files that weren't in this folder when it was read in full.
+/// A choice that another folder could still claim, such as one on a drive that is away, stays.
+priv fn State.forget_in(mut s: State, slot: u64) {
+    let old = std.mem.take(mut s.parked)
+    for line in old.lines() {
+        let path = saved_path(line)
+        let hold = !s.spots[slot].covers(path)
+        for i in 0..s.spots.len() { if i != slot && s.spots[i].reach != .Ready && s.spots[i].covers(path) { hold = true } }
+        if hold { s.parked.push("$line\n") }
+    }
+}
+
 /// Puts a folder on the list. Returns false when it is there already.
 pub fn State.add_spot(mut s: State, path: str) -> bool {
     for sp in s.spots { if sp.path == path { return false } }
@@ -769,31 +819,36 @@ pub fn State.drop_spot(mut s: State, slot: u64) {
     let rest: Vec<Spot> = []
     for sp in s.spots { if sp.path != dir { rest.push(sp.clone()) } }
     s.spots = move rest
-    for it in mut s.items {
-        // Files Cull always reads stay, and so do files on their way to a folder.
-        if !it.added || it.gone || it.leaving || parent_of(it.path) != dir { continue }
-        s.parked.push(line_of(it))
-        it.verdict = .Undecided
-        it.twin = 0
-        it.gone = true
-    }
-    if s.spots.is_empty() && s.filter == .Folders { s.filter = .All }
-    s.note = ""
-    s.history = []
     s.settings_unsaved = true
-    s.unsaved = true
-    s.merge_queue()
+    s.let_go()
     s.list_types()
 }
 
-/// Takes in the reader's answer: one word, then a line per file with size, date, inode and name.
+/// Takes files out of the pile when no folder on the list holds them any more. Nothing on disk changes.
+priv fn State.let_go(mut s: State) {
+    for i in 0..s.items.len() {
+        // Files Cull always reads stay, and so do files on their way to a folder.
+        if !s.items[i].added || s.items[i].gone || s.items[i].leaving || !s.home_of(s.items[i].path).is_empty() { continue }
+        s.parked.push(line_of(s.items[i]))
+        s.items[i].verdict = .Undecided
+        s.items[i].twin = 0
+        s.items[i].gone = true
+    }
+    if !s.has_added() && s.filter == .Folders { s.filter = .All }
+    s.note = ""
+    s.history = []
+    s.unsaved = true
+    s.merge_queue()
+}
+
+/// Takes in the reader's answer: one word, then a line per file with size, date, inode and path inside the folder.
 pub fn State.take_spot(mut s: State, slot: u64, text: str) {
     let dir = s.spots[slot].path.clone()
     s.spots[slot].answer = ""
     let lines = text.lines()
     let word = if lines.is_empty() { "" } else { lines[0].clone() }
-    s.spots[slot].reach = if word == "ready" { .Ready } else if word == "missing" { .Missing } else if word == "blocked" { .Blocked } else { .Slow }
-    if word == "ready" {
+    s.spots[slot].reach = if word == "ready" { .Ready } else if word == "partly" { .Partly } else if word == "missing" { .Missing } else if word == "blocked" { .Blocked } else { .Slow }
+    if word == "ready" || word == "partly" {
         // The same file can be reachable twice, such as a screenshot in a Desktop you also added. Showing it twice
         // would make it look like its own duplicate.
         let known: Set<str> = Set.new()
@@ -801,18 +856,18 @@ pub fn State.take_spot(mut s: State, slot: u64, text: str) {
         for n in 1..lines.len() {
             let f = lines[n].split("\t")
             if f.len() < 4 { continue }
-            let name = saved_path(lines[n])
-            let path = std.path.join(dir, name)
+            let path = std.path.join(dir, saved_path(lines[n]))
+            let name = folder_name(path)
             let size = std.num.parse_u64(f[0]) ?? 0
             let mtime = std.num.parse_i64(f[1]) ?? 0
             let inode = std.num.parse_u64(f[2]) ?? 0
             if known.contains(path) || known.contains("$inode\t$size\t$mtime\t$name") { continue }
-            let source = if is_screenshot(name) { Source.Screenshots } else { Source.Folder }
+            let source = if is_screenshot(name) { Source.Screenshots } else if dir == s.downloads { Source.Downloads } else { Source.Folder }
             s.items.push(Item { path, name, size, mtime, inode, source, added: true })
         }
         let waiting = std.mem.take(mut s.parked)
         restore(mut s, waiting)
-        s.forget_missing([dir], [])
+        if word == "ready" { s.forget_in(slot) }
         s.unsaved = true
         s.recount = true
         s.merge_queue()
@@ -827,7 +882,7 @@ pub fn State.reading(s: State) -> bool {
 
 pub fn encode_settings(s: State) -> str {
     let out: str = if s.gore.off { "blood\toff\n" } else { "blood\ton\n" }
-    for sp in s.spots { out.push("scan\t${sp.path}\n") }
+    for sp in s.spots { out.push("${if sp.deep { "scan+" } else { "scan" }}\t${sp.path}\n") }
     out
 }
 
@@ -835,6 +890,7 @@ pub fn read_settings(mut s: State, text: str) {
     for line in text.lines() {
         if line == "blood\toff" { s.gore.off = true }
         if line.starts_with("scan\t/") { let _ = s.add_spot(line[5..line.len()].clone()) }
+        if line.starts_with("scan+\t/") && s.add_spot(line[6..line.len()].clone()) { s.spots[s.spots.len() - 1].deep = true }
     }
     s.settings_unsaved = false
 }
