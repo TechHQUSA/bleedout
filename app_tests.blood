@@ -224,3 +224,17 @@ test "the blood switch is remembered" {
         assert save_settings(p, again) && !load(p).gore.off
     }
 }
+
+test "duplicates are found among several files of one size, and empty files never match" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cull")?
+        let home = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let list: Vec<str> = []
+        for p in [("a", "11112"), ("b", "11113"), ("c", "11112"), ("d", "22222"), ("e", "11113"), ("f", "11112"), ("g", ""), ("h", ""), ("i", "111121")] {
+            std.sys.write_text("$home/${p.0}", p.1)?
+            list.push("$home/${p.0}")
+        }
+        assert group_copies(list) == "1\t$home/a\n2\t$home/b\n1\t$home/c\n2\t$home/e\n1\t$home/f\n"
+    }
+}

@@ -132,28 +132,35 @@ pub fn take_copies(p: Places, mut s: State) -> bool needs { std.sys.Fs } {
     true
 }
 
-/// Groups files whose contents match, using a 256-bit fingerprint of every byte.
+/// Groups files whose contents match, comparing every byte. Different sizes are never compared,
+/// and a comparison stops at the first difference.
 pub fn group_copies(paths: Vec<str>) -> str needs { std.sys.Fs } {
-    let first: Map<str, u64> = Map.new()
-    let prints: Vec<str> = []
-    let counts: Map<str, u64> = Map.new()
-    for path in paths {
-        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => { prints.push(""); continue } }
-        let h = std.hash.Blake3.new()
-        h.update(map.view_of())
+    let same_as: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    let twins: Vec<bool> = []
+    for i in 0..paths.len() {
+        same_as.push(i)
+        sizes.push(0)
+        twins.push(false)
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(paths[i])) catch { std.sys.IoError { .. } => continue }
+        sizes[i] = map.view_of().len()
+        for j in 0..i {
+            if same_as[j] != j || sizes[j] != sizes[i] || sizes[i] == 0 { continue }
+            let other = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(paths[j])) catch { std.sys.IoError { .. } => continue }
+            let equal = std.bytes.eq(map.view_of(), other.view_of())
+            let _ = try other.close()
+            if equal { same_as[i] = j; twins[i] = true; twins[j] = true; break }
+        }
         let _ = try map.close()
-        let key: str = ""
-        for b in h.finish() { key.push("${b}.") }
-        counts.insert(key.clone(), (counts.lookup(key) ?? 0) + 1)
-        prints.push(move key)
     }
     let out: str = ""
+    let number: Vec<u64> = Vec.filled<u64>(paths.len(), 0)
     let next: u64 = 1
     for i in 0..paths.len() {
-        if prints[i].is_empty() || (counts.lookup(prints[i]) ?? 0) < 2 { continue }
-        let g = first.lookup(prints[i]) ?? 0
-        if g == 0 { g = next; next += 1; first.insert(prints[i].clone(), g) }
-        out.push("$g\t${paths[i]}\n")
+        if !twins[i] { continue }
+        let first = same_as[i]
+        if number[first] == 0 { number[first] = next; next += 1 }
+        out.push("${number[first]}\t${paths[i]}\n")
     }
     out
 }

@@ -7,13 +7,10 @@ app=dist/Cull.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS"
 blood pkg fetch
-blood build cull.main --release --opt=s --lto=full -o "$app/Contents/MacOS/Cull"
-mkdir -p "$app/Contents/Resources" dist/Cull.iconset
-for n in 16 32 128 256 512; do
-  sips -z $n $n assets/icon.png --out dist/Cull.iconset/icon_${n}x${n}.png >/dev/null
-  sips -z $((n*2)) $((n*2)) assets/icon.png --out dist/Cull.iconset/icon_${n}x${n}@2x.png >/dev/null
-done
-iconutil -c icns dist/Cull.iconset -o "$app/Contents/Resources/Cull.icns"
+# Smallest code everywhere except the busy parts listed in the recording (see record-profile.sh).
+blood build cull.main --release --opt=z --lto=full --pgo=use=assets/cull.profdata -o "$app/Contents/MacOS/Cull"
+mkdir -p "$app/Contents/Resources"
+cp assets/Cull.icns "$app/Contents/Resources/Cull.icns"
 cat > "$app/Contents/Info.plist" <<'P'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -31,5 +28,6 @@ cat > "$app/Contents/Info.plist" <<'P'
 <key>NSDesktopFolderUsageDescription</key><string>Cull shows the screenshots on your Desktop so you can keep or cut them.</string>
 </dict></plist>
 P
+strip "$app/Contents/MacOS/Cull" 2>/dev/null
 codesign --force --sign - "$app"
 echo "Built $app"
