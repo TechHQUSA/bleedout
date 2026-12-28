@@ -301,3 +301,49 @@ pub fn gore_front<Msg>(g: Gore, mut v: ui.View<Msg>) {
         }
     }
 }
+
+/// A glass jar with `part` (0 to 1) of its height filled. The surface sways and a drop falls in while the blood runs.
+pub fn gore_jar<Msg>(g: Gore, part: f32, mut v: ui.View<Msg>) {
+    if g.off { return }
+    v.canvas("jar", ui.Size { w: 120.0, h: 148.0 }) { mut c, _ => paint_jar(g, ui.clamp01(part), mut c) }
+    v.decorative()
+}
+
+priv fn paint_jar(g: Gore, part: f32, mut c: ui.canvas.Ctx) {
+    let floor: f32 = 138.0
+    let top = floor - 6.0 - 88.0 * std.num.max<f32>(0.03, part)
+    // The blood: thick lines from side to side, narrower near the round corners at the bottom.
+    let y = floor - 5.0
+    while y > top + 4.0 {
+        let low = std.num.max<f32>(0.0, y - (floor - 14.0))
+        let half = 40.0 - low * low * 0.09
+        c.line(pt(60.0 - half, y), pt(60.0 + half, y), ink(if y > floor - 12.0 { DARK } else { RED }, 7.0))
+        y -= 4.5
+    }
+    let sway = 2.2 * std.f32.sin(g.flow * 1.6)
+    c.quad_bezier(pt(20.0, top + 4.0), pt(40.0, top + 4.0 + sway * 2.0), pt(60.0, top + 4.0), ink(RED, 7.0))
+    c.quad_bezier(pt(60.0, top + 4.0), pt(80.0, top + 4.0 - sway * 2.0), pt(100.0, top + 4.0), ink(RED, 7.0))
+    c.quad_bezier(pt(24.0, top + 1.8), pt(42.0, top + 1.8 + sway * 2.0), pt(58.0, top + 1.8), ink(WET, 0.9))
+    // One drop every few seconds.
+    let turn = g.flow / 2.6
+    let p = turn - turn.to_u64().to_f32()
+    if p < 0.5 {
+        let fall = p / 0.5
+        let at = 4.0 + (top - 4.0) * fall * fall
+        drop_shape(mut c, 60.0, at, 2.8, 1.0 + fall * 0.6)
+    } else if p < 0.75 {
+        let k = (p - 0.5) / 0.25
+        c.quad_bezier(pt(60.0 - 16.0 * k, top + 1.5), pt(60.0, top - 5.0 * (1.0 - k)), pt(60.0 + 16.0 * k, top + 1.5), ink(RED, 2.4 * (1.0 - k)))
+    }
+    // The glass.
+    let glass = ink(BONE, 2.2)
+    c.line(pt(14.0, 36.0), pt(14.0, floor - 12.0), glass)
+    c.line(pt(106.0, 36.0), pt(106.0, floor - 12.0), glass)
+    c.quad_bezier(pt(14.0, floor - 12.0), pt(14.0, floor + 1.0), pt(28.0, floor + 1.0), glass)
+    c.quad_bezier(pt(106.0, floor - 12.0), pt(106.0, floor + 1.0), pt(92.0, floor + 1.0), glass)
+    c.line(pt(28.0, floor + 1.0), pt(92.0, floor + 1.0), glass)
+    c.quad_bezier(pt(14.0, 36.0), pt(14.0, 26.0), pt(24.0, 24.0), glass)
+    c.quad_bezier(pt(106.0, 36.0), pt(106.0, 26.0), pt(96.0, 24.0), glass)
+    c.line(pt(22.0, 18.0), pt(98.0, 18.0), ink(BONE, 5.0))
+    c.line(pt(23.0, 44.0), pt(23.0, 96.0), ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.from_rgb(BONE_HI, 0.22), caps: ui.CAP_ROUND })
+}

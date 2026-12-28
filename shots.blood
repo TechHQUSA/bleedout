@@ -27,6 +27,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         if bleedout.undo_cli() is .Some(code) { return code }
         if bleedout.similar_cli() is .Some(code) { return code }
         if bleedout.easy_cli() is .Some(code) { return code }
+        if bleedout.words_cli() is .Some(code) { return code }
         let .Some(dir) = std.sys.Env.var("BLEEDOUT_HOME") else {
             std.sys.Stdio.eprintln("Set BLEEDOUT_HOME to a test folder first")
             return 1

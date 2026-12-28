@@ -1,0 +1,117 @@
+/// Reads the words in pictures, so you can search for them. macOS does the reading, on this Mac only. What it finds is
+/// remembered in Bleedout's own cache folder, so each picture is read once.
+namespace bleedout
+
+/// Runs inside macOS's `osascript`, which can use Apple's text recognition. One line of words for each picture.
+const READ_JS: str = r#"ObjC.import('Foundation'); ObjC.import('Vision');
+function run(argv) {
+  const text = $.NSString.stringWithContentsOfFileEncodingError(argv[0], $.NSUTF8StringEncoding, null);
+  const out = [];
+  for (const p of ObjC.unwrap(text).split('\n').filter(x => x)) {
+    let w = [];
+    try {
+      const r = $.VNRecognizeTextRequest.alloc.init; r.recognitionLevel = 0; r.usesLanguageCorrection = false;
+      const h = $.VNImageRequestHandler.alloc.initWithURLOptions($.NSURL.fileURLWithPath(p), $.NSDictionary.dictionary);
+      h.performRequestsError($.NSArray.arrayWithObject(r), null);
+      const n = r.results.count;
+      for (let i = 0; i < n; i++) w.push(ObjC.unwrap(r.results.objectAtIndex(i).topCandidates(1).objectAtIndex(0).string));
+    } catch (e) {}
+    out.push(w.join(' ').replace(/\s+/g, ' ').slice(0, 4000));
+  }
+  $(out.join('\n') + '\n').writeToFileAtomicallyEncodingError(argv[1], true, $.NSUTF8StringEncoding, null);
+}"#
+
+const BATCH: u64 = 20
+
+/// Words by list line: size, date, inode and path.
+pub fn read_words(text: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for line in text.lines() {
+        let at = line.find("\t") catch { NotFound {} => continue }
+        out.insert(line[at + 1..line.len()].clone(), line[0..at].clone())
+    }
+    out
+}
+
+/// Reads every picture in `list` that isn't in `memory` yet, and saves after each batch.
+pub fn learn_words(list: str, memory: str, tool: str) needs { std.sys.Fs, std.sys.Process } {
+    let known = read_words(std.sys.Fs.read_text(memory) ?? "")
+    let files = list.lines()
+    let todo: Vec<str> = []
+    for f in files { if !f.is_empty() && known.lookup(f) is .None { todo.push(f.clone()) } }
+    let at: u64 = 0
+    while at < todo.len() {
+        let some = todo.slice(at, std.num.min<u64>(at + BATCH, todo.len()))
+        at += BATCH
+        let got = read_pictures(some, memory, tool)
+        for i in 0..some.len() {
+            // One bad picture must not lose the others, so a failed batch goes one by one.
+            let one: Vec<str> = if got.len() == some.len() { [got[i].clone()] } else { read_pictures([some[i].clone()], memory, tool) }
+            known.insert(some[i].clone(), if one.len() == 1 { std.text.lower(std.text.replace(one[0], "\t", " ")) } else { "" })
+        }
+        keep_words(memory, known, files)
+    }
+}
+
+priv fn read_pictures(some: Vec<str>, memory: str, tool: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let paths: str = ""
+    for f in some { paths.push("${saved_path(f)}\n") }
+    if std.sys.Fs.exists("$memory.out") ?? false { let _ = try std.sys.Fs.remove("$memory.out") }
+    if !(try std.sys.write_text("$memory.in", paths)).is_ok() { return [] }
+    let c = std.sys.command("/usr/bin/perl")
+    // The first time, macOS can need more than a minute to load its reader.
+    c.args = ["-e", "alarm 300; exec @ARGV", tool.clone(), "-l", "JavaScript", "-e", READ_JS.clone(), "$memory.in", "$memory.out"]
+    let _: Option<std.sys.Output> = try std.sys.Process.run(c)
+    (std.sys.Fs.read_text("$memory.out") ?? "").lines()
+}
+
+priv fn keep_words(memory: str, words: Map<str, str>, files: Vec<str>) needs { std.sys.Fs } {
+    let now: Set<str> = Set.new()
+    let paths: Set<str> = Set.new()
+    for f in files { let _ = now.insert(f.clone()); let _ = paths.insert(saved_path(f)) }
+    let out: str = ""
+    let n: u64 = 0
+    for (k, v) in words.entries() {
+        if n >= 20_000 || (!now.contains(k) && paths.contains(saved_path(k))) { continue }
+        out.push("$v\t$k\n")
+        n += 1
+    }
+    let _ = try std.sys.write_text(memory, out)
+}
+
+/// `Bleedout --words LIST MEMORY`. Returns `.None` when these arguments are not for this.
+pub fn words_cli() -> Option<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let a = std.os.args()
+    if a.len() != 3 || a[0] != "--words" { return .None }
+    learn_words(std.sys.Fs.read_text(a[1]) ?? "", a[2], "/usr/bin/osascript")
+    .Some(0)
+}
+
+priv fn words_file(p: Places) -> str { "${parent_of(p.previews)}/words.tsv" }
+
+/// Starts reading new pictures. This only happens once you open the search.
+pub fn start_words(p: Places, mut s: State) needs { std.sys.Fs, std.sys.Process } {
+    s.reading_words = true
+    s.words_seen = 0
+    s.words_answer = next_answer(p, mut s, "words")
+    if !(try std.sys.write_text("${s.words_answer}.list", s.pictures())).is_ok() { s.reading_words = false; return }
+    let _ = background(["-c", r#"( /usr/bin/nice -n 10 "$1" --words "$2.list" "$3"; : > "$2" ) </dev/null >/dev/null 2>&1 &"#, "sh", p.exe.clone(), s.words_answer.clone(), words_file(p)])
+}
+
+/// Picks up what was read so far. Returns true when there was something new.
+pub fn take_words(p: Places, mut s: State) -> bool needs { std.sys.Fs } {
+    if !s.reading_words { return false }
+    let done = std.sys.Fs.exists(s.words_answer) ?? false
+    let st = std.sys.Fs.stat(words_file(p)) catch { std.sys.IoError { .. } => { if done { s.reading_words = false }; return done } }
+    if !done && st.modified.ns == s.words_seen { return false }
+    s.words_seen = st.modified.ns
+    if done { s.reading_words = false }
+    let all = read_words(std.sys.Fs.read_text(words_file(p)) ?? "")
+    s.words = Map.new()
+    s.unread = 0
+    for line in s.pictures().lines() {
+        if all.lookup(line) is .Some(w) { s.words.insert(saved_path(line), w.clone()) } else { s.unread += 1 }
+    }
+    s.search()
+    true
+}

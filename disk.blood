@@ -85,6 +85,7 @@ pub fn load(p: Places) -> State needs { std.sys.Fs, std.sys.Clock } {
     if std.sys.Fs.exists(rules_file) ?? false { s.rules = read_rules(std.sys.Fs.read_text(rules_file) ?? "") }
     else if p.real { s.rules = read_rules(DEFAULT_RULES) }
     s.log = read_log(std.sys.Fs.read_text("${p.data}/undo.tsv") ?? "")
+    s.older = read_older(std.sys.Fs.read_text("${p.data}/undo-older.tsv") ?? "")
     s.rebuild_queue()
     s
 }
@@ -186,7 +187,7 @@ const SCAN_SH: str = r#"( if /usr/bin/perl -e 'alarm 150; exec @ARGV' "$1" --sca
 /// Reads added folders in the background, because a network folder can take seconds. Returns true when one arrived.
 /// Nothing arrives while you review or finish: a file must not join a list you have already checked.
 pub fn spot_step(p: Places, mut s: State) -> bool needs { std.sys.Fs, std.sys.Process } {
-    if !s.reading() || s.screen == .Review || s.screen == .Finishing || s.screen == .Undoing || s.screen == .Copies || s.screen == .Alike || s.screen == .Easy || s.renaming { return false }
+    if !s.reading() || s.screen == .Review || s.screen == .Finishing || s.screen == .Undoing || s.screen == .Copies || s.screen == .Alike || s.screen == .Easy || s.screen == .Search || s.renaming { return false }
     let changed = false
     for i in 0..s.spots.len() {
         if s.spots[i].reach != .Reading { continue }
@@ -501,6 +502,9 @@ pub fn trash_some(p: Places, mut s: State, limit: u64) needs { std.sys.Fs, std.s
             s.items[ix].gone = true
             let it = s.items[ix].clone()
             s.note_gone(it, landed_at(said, it.path), "")
+            s.drained += it.size
+            s.drained_files += 1
+            s.settings_unsaved = true
             if refused.contains(s.items[ix].path) { count_aside(mut s, s.items[ix].clone()) } else {
                 s.trashed += 1
                 s.trashed_bytes += s.items[ix].size
@@ -709,9 +713,9 @@ pub fn undo_cli() -> Option<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process
 /// Starts the undo in the background. The log on disk stays until the answer is in, so a crash loses nothing.
 pub fn start_undo(p: Places, mut s: State) needs { std.sys.Fs, std.sys.Process } {
     s.undo_answer = next_answer(p, mut s, "undo")
-    if !save_log(p, s) { s.undo_answer = ""; s.screen = .Done; s.undo_note = "Bleedout couldn't write its log, so nothing was moved."; return }
+    if !(try std.sys.write_text("${s.undo_answer}.log", encode_log(s.finish_log(s.undoing)))).is_ok() || !save_log(p, s) { s.undo_answer = ""; s.screen = .Done; s.undo_note = "Bleedout couldn't write its log, so nothing was moved."; return }
     s.log_unsaved = false
-    let _ = background(["-c", r#"( "$1" --undo "$2" "$3.part" "$4" || : > "$3.part"; mv "$3.part" "$3" ) </dev/null >/dev/null 2>&1 &"#, "sh", p.exe.clone(), "${p.data}/undo.tsv", s.undo_answer.clone(), p.trash.clone()])
+    let _ = background(["-c", r#"( "$1" --undo "$2" "$3.part" "$4" || : > "$3.part"; mv "$3.part" "$3" ) </dev/null >/dev/null 2>&1 &"#, "sh", p.exe.clone(), "${s.undo_answer}.log", s.undo_answer.clone(), p.trash.clone()])
 }
 
 /// Picks up the undo's answer and reads the folders again. Returns true when it was there.
@@ -722,11 +726,14 @@ pub fn take_undo(p: Places, mut s: State) -> bool needs { std.sys.Fs, std.sys.Cl
     let cut = text.find("\n") catch { NotFound {} => 0 }
     let back = if cut == 0 { 0 } else { std.num.parse_u64(text[0..cut]) ?? 0 }
     let rest = text[(if cut == 0 { 0 } else { cut + 1 })..text.len()].clone()
-    let left: Vec<Gone> = if cut == 0 { s.log.clone() } else { read_log(rest) }
+    let whole = s.finish_log(s.undoing)
+    let left: Vec<Gone> = if cut == 0 { whole.clone() } else { read_log(rest) }
     let stuck: Set<str> = Set.new()
     for g in left { let _ = stuck.insert(g.from.clone()) }
-    for g in s.log {
+    for g in whole {
         if stuck.contains(g.from) { continue }
+        // What came back is no longer in the jar.
+        if g.verdict == .Cut && s.drained_files > 0 { s.drained -= std.num.min<u64>(s.drained, g.size); s.drained_files -= 1 }
         // A file that only had a new name comes back as a fresh card, so you can name it again.
         if g.verdict == .Keep && parent_of(g.to) == parent_of(g.from) { continue }
         if !g.copy.is_empty() {
@@ -744,11 +751,16 @@ pub fn take_undo(p: Places, mut s: State) -> bool needs { std.sys.Fs, std.sys.Cl
     fresh.run = s.run
     fresh.seq = s.seq
     fresh.mover = Mover { run: s.mover.run, seq: s.mover.seq }
-    fresh.log = move left
-    fresh.log_unsaved = true
+    fresh.log = s.log.clone()
+    fresh.log_at = s.log_at
+    fresh.older = s.older.clone()
+    fresh.keep_in_log(s.undoing, left)
+    fresh.undoing = s.undoing
+    fresh.undo_left = move left
+    fresh.words = s.words.clone()
     fresh.recount = true
     fresh.screen = .Done
-    fresh.undo_note = if fresh.log.is_empty() { "${files(back)} back where ${if back == 1 { "it was" } else { "they were" }}" } else { "${files(back)} back, ${files(fresh.log.len())} could not be put back" }
+    fresh.undo_note = if fresh.undo_left.is_empty() { "${files(back)} back where ${if back == 1 { "it was" } else { "they were" }}" } else { "${files(back)} back, ${files(fresh.undo_left.len())} could not be put back" }
     s = move fresh
     true
 }
@@ -756,7 +768,8 @@ pub fn take_undo(p: Places, mut s: State) -> bool needs { std.sys.Fs, std.sys.Cl
 priv fn save_rules_if_new(p: Places, s: State) -> bool needs { std.sys.Fs } { if s.rules_unsaved { save_rules(p, s) } else { true } }
 
 pub fn save_log(p: Places, s: State) -> bool needs { std.sys.Fs } {
-    (try std.sys.write_text("${p.data}/undo.tsv", encode_log(s.log))).is_ok()
+    // The older ones first: a crash in between leaves a finish twice, never not at all.
+    (try std.sys.write_text("${p.data}/undo-older.tsv", encode_older(s.older))).is_ok() && (try std.sys.write_text("${p.data}/undo.tsv", encode_log(s.log))).is_ok()
 }
 
 /// Drops the files that are gone. Item numbers change, so history and previews reset.
@@ -769,6 +782,7 @@ pub fn finish(mut s: State) {
     s.copies = []
     s.alike = []
     s.easy_rows = []
+    s.hits = []
     s.packs = []
     s.unsaved = true
     s.rebuild_queue()

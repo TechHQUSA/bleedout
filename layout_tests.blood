@@ -134,11 +134,30 @@ priv fn screens() -> Vec<State> {
     out.push(back.clone())
     back.undo_note = "1200 files back, 40 files could not be put back"
     out.push(back.clone())
+    back.undo_left = gone.clone()
+    back.drained = 48_300_000_000
+    back.drained_files = 1231
+    out.push(back.clone())
+    back.undo_note = ""
+    out.push(back.clone())
+    for k in 0..OLDER { back.older.push(Finished { at: 1_700_000_000_000_000_000, log: gone.clone() }) }
     on(mut back, .Folders, mut c)
     out.push(back.clone())
     back.log = []
     back.screen = .Done
     out.push(move back)
+    // Searching: nothing typed, many results with words, and one cut.
+    let hunt = crowded()
+    on(mut hunt, .Search, mut c)
+    hunt.reading_words = true
+    out.push(hunt.clone())
+    hunt.unread = 1234
+    for it in hunt.items { hunt.words.insert(it.path.clone(), "some long words that were in the picture part of it and more") }
+    hunt.find.set("part")
+    hunt.search()
+    out.push(hunt.clone())
+    on(mut hunt, .MarkHit { ix: hunt.hits[0] }, mut c)
+    out.push(move hunt)
     // Easy cuts, before and after, with every kind of reason.
     let simple = crowded()
     for i in 0..12u64 { simple.items[i].verdict = .Undecided; simple.easy.push(Easy { path: simple.items[i].path.clone(), why: if i % 3 == 0 { .Unpacked } else if i % 3 == 1 { .Installed } else { .Unfinished }, with: "A folder with quite a long name that goes on and on", parts: ["/q/$i", "/q/x$i"] }) }
@@ -201,7 +220,7 @@ test "nothing runs off the sides or bottom of the window" {
         for s0 in screens() {
             let s = s0.clone()
             let w = settled(mut s, size.0, size.1)
-            let scrolls = s.screen == .Review || s.screen == .Folders || s.screen == .Copies || s.screen == .Alike || s.screen == .Easy
+            let scrolls = s.screen == .Review || s.screen == .Folders || s.screen == .Copies || s.screen == .Alike || s.screen == .Easy || s.screen == .Search
             for i in 0..w.slab.shown.id.len() {
                 let r = w.slab.shown.presented[i]
                 if r.w <= 0.0 { continue }

@@ -1,0 +1,142 @@
+/// Older finishes, the jar, searching for words, and the weekly reminder.
+namespace bleedout
+
+priv fn gone(name: str, v: Verdict) -> Gone { Gone { verdict: v, size: 5, mtime: 7, from: "/d/$name", to: "/t/$name" } }
+
+test "earlier finishes are kept, newest first, and survive saving" {
+    let s = sample()
+    let c = ui.Cmds.new<Msg>()
+    for round in 0..12i64 {
+        s.log = [gone("r$round", .Cut), gone("odd\tname", .Keep)]
+        s.log_at = 100 + round
+        s.items[0].verdict = .Cut
+        s.items[0].gone = false
+        on(mut s, .Review, mut c)
+        on(mut s, .Finish, mut c)
+        s.to_trash = []
+    }
+    assert s.older.len() == OLDER && s.older[0].at == 111 && s.older[8].at == 103 && s.log.is_empty() && s.log_at == 0
+    let back = read_older(encode_older(s.older))
+    assert back.len() == OLDER && encode_older(back) == encode_older(s.older) && back[2].log[1].from == "/d/odd\tname"
+    assert read_older("junk\n5\t900\nx\n").is_empty()
+    // A finish that adds to moves still running belongs to the same one.
+    s.log = [gone("x", .Cut)]
+    s.mover.waiting = [Move { item: s.items[1].clone(), dest: "/x" }]
+    s.items[0].verdict = .Cut
+    on(mut s, .Review, mut c)
+    on(mut s, .Finish, mut c)
+    assert s.log.len() == 1 && s.older[0].at == 111
+}
+
+test "an older finish can be undone, and the newer one stays as it is" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
+        let raw = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = std.sys.Fs.resolve(raw)?
+        let p = home_with(home, ["Downloads", "cache", "Bin"])?
+        p.trash = talking_trash(home)?
+        for n in ["a.txt", "b.txt"] { std.sys.write_text("$home/Downloads/$n", "text $n")? }
+        let s = load(p)
+        s.items[0].verdict = .Cut
+        let first = s.items[0].name.clone()
+        finish_all(p, mut s)
+        assert s.log.len() == 1 && s.drained_files == 1 && s.drained == 10
+        s.items[0].verdict = .Cut
+        let second = s.items[0].name.clone()
+        finish_all(p, mut s)
+        assert s.older.len() == 1 && s.can_undo_at(1) && !s.can_undo_at(2) && s.drained_files == 2
+        assert save_log(p, s) && save_settings(p, s) && load(p).older.len() == 1 && load(p).drained == 20
+        let r = put_back(p.trash, s.finish_log(1))
+        assert r.back == 1 && std.sys.Fs.read_text("$home/Downloads/$first")? == "text $first" && !std.sys.Fs.exists("$home/Downloads/$second")?
+        s.screen = .Undoing
+        s.undoing = 1
+        s.undo_answer = "$home/cache/u.answer"
+        std.sys.write_text(s.undo_answer, "1\n")?
+        assert take_undo(p, mut s) && s.older.is_empty() && s.log.len() == 1 && s.undo_left.is_empty()
+        assert s.drained_files == 1 && s.drained == 10 && s.count(.Cut) == 1
+    }
+}
+
+test "the jar always has room left" {
+    assert jar_size(0) == 1_000_000_000 && jar_size(999_999_999) == 1_000_000_000 && jar_size(1_000_000_000) == 5_000_000_000
+    assert jar_size(5_000_000_000) == 10_000_000_000 && jar_size(60_000_000_000) == 100_000_000_000
+}
+
+test "search finds names, folders and words in pictures, and needs every word" {
+    let s = State {}
+    let rows: Vec<(str, i64)> = [("/d/eBay label.pdf", 1), ("/d/taxes/IMG_1.jpg", 3), ("/d/IMG_2.jpg", 2)]
+    for x in rows { s.items.push(Item { path: x.0.clone(), name: folder_name(x.0), size: 5000, mtime: x.1, inode: 1, source: .Folder }) }
+    s.words.insert("/d/IMG_2.jpg", "thank you for your ébay order, total due 129.95 usd paid in full today")
+    s.find.set("img")
+    s.search()
+    assert s.hits == [1, 2] && s.snippet(1).is_empty()
+    s.find.set("TOTAL  129")
+    s.search()
+    assert s.hits == [2] && s.snippet(2).contains("total due 129") && s.snippet(2).starts_with("…")
+    s.find.set("taxes")
+    s.search()
+    assert s.hits == [1]
+    s.find.set("taxes total")
+    s.search()
+    assert s.hits.is_empty()
+    s.find.set("  ")
+    s.search()
+    assert s.hits.is_empty()
+    s.items[2].gone = true
+    s.find.set("due")
+    s.search()
+    assert s.hits.is_empty()
+}
+
+test "typing in the search box never cuts anything" {
+    let s = sample()
+    let w = ui.Scene.open<Msg>(1024, 1000.0, 760.0)
+    let sh = ui.FakeShell {}
+    frames(mut w, mut s, mut sh, 16, 64)
+    let left = s.left()
+    w.input_with(mut s, .Key { key: .Char { ch: 'f' }, mods: ui.Mods { cmd: true } }, draw, old_on)
+    frames(mut w, mut s, mut sh, 80, 160)
+    assert s.screen == .Search
+    w.input_with(mut s, .Commit { text: "1r" }, draw, old_on)
+    w.input_with(mut s, .Key { key: .Left }, draw, old_on)
+    frames(mut w, mut s, mut sh, 176, 240)
+    assert s.find.value == "1r" && s.count(.Undecided) == s.items.len()
+    w.input_with(mut s, .Key { key: .Escape }, draw, old_on)
+    frames(mut w, mut s, mut sh, 256, 320)
+    assert s.screen == .Swipe && s.left() == left
+}
+
+test "each picture is read once, and one bad picture doesn't lose the others" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
+        let home = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        // Stands in for osascript: the words are the file's text. It crashes on a list with "bad" in it.
+        std.sys.write_text("$home/tool", "#!/bin/sh\necho x >> '$home/calls'\ngrep -q bad \"$$5\" && exit 3\nwhile read -r f; do cat \"$$f\"; done < \"$$5\" > \"$$6\"\n")?
+        let ch = std.sys.command("/bin/chmod")
+        ch.args = ["+x", "$home/tool"]
+        let _: Option<std.sys.Output> = try std.sys.Process.run(ch)
+        let list: str = ""
+        for n in ["a", "bad", "c"] { std.sys.write_text("$home/$n.png", "Words\tOf $n\n")?; list.push("9\t1\t1\t$home/$n.png\n") }
+        learn_words(list, "$home/words", "$home/tool")
+        let got = read_words(std.sys.Fs.read_text("$home/words")?)
+        assert got.lookup("9\t1\t1\t$home/a.png") == .Some("words of a") && got.lookup("9\t1\t1\t$home/c.png") == .Some("words of c") && got.lookup("9\t1\t1\t$home/bad.png") == .Some("")
+        assert std.sys.Fs.read_text("$home/calls")?.lines().len() == 4
+        learn_words(list, "$home/words", "$home/tool")
+        assert std.sys.Fs.read_text("$home/calls")?.lines().len() == 4
+    }
+}
+
+test "the reminder counts what is waiting, and stays quiet when nothing is" {
+    let s = sample()
+    assert reminder_text(s).starts_with("${s.items.len()} files to sort, ")
+    for it in mut s.items { it.verdict = .Keep }
+    assert reminder_text(s).is_empty()
+    assert agent_text("/A & B/Bleedout").contains("<string>/A &amp; B/Bleedout</string><string>--remind</string>")
+    let c = ui.Cmds.new<Msg>()
+    on(mut s, .Remind { on: true }, mut c)
+    let again = State {}
+    read_settings(mut again, encode_settings(s))
+    assert again.remind && s.jobs[0] == .Remind { on: true }
+}

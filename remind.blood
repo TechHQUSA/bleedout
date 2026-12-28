@@ -1,0 +1,68 @@
+/// The weekly reminder. macOS starts `Bleedout --remind` every Sunday at 17:00. It counts, tells you, and stops.
+/// It never moves a file. The reminder is off until you turn it on.
+namespace bleedout
+
+const LABEL: str = "com.techhq.bleedout.reminder"
+
+pub fn agent_text(exe: str) -> str {
+    let safe = std.text.replace(std.text.replace(exe, "&", "&amp;"), "<", "&lt;")
+    std.text.replace(r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>com.techhq.bleedout.reminder</string>
+<key>ProgramArguments</key><array><string>EXE</string><string>--remind</string></array>
+<key>StartCalendarInterval</key><dict><key>Weekday</key><integer>0</integer><key>Hour</key><integer>17</integer><key>Minute</key><integer>0</integer></dict>
+</dict></plist>
+"#, "EXE", safe)
+}
+
+priv fn agent_file(p: Places) -> str { "${p.home}/Library/LaunchAgents/$LABEL.plist" }
+
+priv fn launchctl(p: Places, word: str) needs { std.sys.Process } {
+    let c = std.sys.command("/bin/sh")
+    c.args = ["-c", r#"/bin/launchctl bootout "gui/$(id -u)/$1" 2>/dev/null; [ "$2" = on ] && /bin/launchctl bootstrap "gui/$(id -u)" "$3"; exit 0"#, "sh", LABEL.clone(), word.clone(), agent_file(p)]
+    let _: Option<std.sys.Output> = try std.sys.Process.run(c)
+}
+
+/// Turns the reminder on or off. A test folder never touches the real settings of this Mac.
+pub fn set_reminder(p: Places, mut s: State, on: bool) needs { std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    if !p.real { return }
+    if on {
+        let ok = (try std.sys.Fs.make_dir_all("${p.home}/Library/LaunchAgents")).is_ok() && (try std.sys.write_text(agent_file(p), agent_text(p.exe))).is_ok()
+        if !ok { s.remind = false; s.settings_unsaved = true; s.note = "Bleedout couldn't set the reminder."; return }
+        launchctl(p, "on")
+        // macOS asks for permission with the first message, so send one while you are here.
+        let _: Option<()> = try ui.desktop.notify(ui.desktop.Notification { title: "Reminder is on", body: "Bleedout will tell you every Sunday at 17:00 what is waiting." })
+    } else {
+        launchctl(p, "off")
+        if std.sys.Fs.exists(agent_file(p)) ?? false { let _ = try std.sys.Fs.remove(agent_file(p)) }
+    }
+}
+
+/// Points the reminder at this copy of the app, in case you moved it.
+pub fn check_reminder(p: Places, s: State) needs { std.sys.Fs, std.sys.Process } {
+    if !p.real || !s.remind || (std.sys.Fs.read_text(agent_file(p)) ?? "") == agent_text(p.exe) { return }
+    if (try std.sys.write_text(agent_file(p), agent_text(p.exe))).is_ok() { launchctl(p, "on") }
+}
+
+/// What the reminder says, or "" when nothing is waiting.
+pub fn reminder_text(s: State) -> str {
+    let n: u64 = 0
+    let bytes: u64 = 0
+    for it in s.items { if it.verdict == .Undecided && !it.gone { n += 1; bytes += it.size } }
+    if n == 0 { "" } else { "${files(n)} to sort, ${human(bytes)}" }
+}
+
+/// `Bleedout --remind`. Reads Downloads and screenshots, and changes nothing.
+pub fn remind_cli() -> Option<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host } {
+    let a = std.os.args()
+    if a.len() != 1 || a[0] != "--remind" { return .None }
+    let home = std.sys.Env.var("BLEEDOUT_HOME") ?? (std.sys.Env.var("HOME") ?? "/")
+    let s = load(Places { home: home.clone(), data: "$home/Library/Application Support/Bleedout", previews: "" })
+    let text = reminder_text(s)
+    if text.is_empty() { return .Some(0) }
+    let sent: Option<()> = try ui.desktop.notify(ui.desktop.Notification { title: "Time to drain", body: text })
+    // macOS takes the message in the background, so give it a moment.
+    std.sys.Clock.sleep(std.time.millis(3000))
+    .Some(if sent is .Some(_) { 0 } else { 1 })
+}

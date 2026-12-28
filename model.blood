@@ -15,7 +15,7 @@ pub enum Filter { All, Screenshots, Downloads, Folders }
 pub enum Order { Biggest, Oldest, Newest }
 
 @derive(Copy, Eq)
-pub enum Screen { Swipe, Review, Folders, Copies, Alike, Easy, Finishing, Done, Undoing }
+pub enum Screen { Swipe, Review, Folders, Copies, Alike, Easy, Search, Finishing, Done, Undoing }
 
 pub struct Item {
     pub path: str
@@ -87,7 +87,7 @@ pub struct Pic {
 
 /// Things the user asked for that touch the disk. The main loop does them.
 @derive(Copy, Eq)
-pub enum Job { Look { ix: u64 }, OpenTrash, PutBack, Pick { slot: u64 }, AddSpot, PickFav { slot: u64 } }
+pub enum Job { Look { ix: u64 }, OpenTrash, PutBack { slot: u64 }, Remind { on: bool }, Pick { slot: u64 }, AddSpot, PickFav { slot: u64 } }
 
 /// One file that left its place in the last finish, so it can come back.
 pub struct Gone {
@@ -100,6 +100,12 @@ pub struct Gone {
     /// The copy Bleedout made in the folder for its type. Empty when there is none, or it was there before.
     pub copy: str = ""
 }
+
+/// An earlier finish that can still be undone.
+pub struct Finished { pub at: i64, pub log: Vec<Gone> }
+
+/// Finishes kept besides the last one.
+pub const OLDER: u64 = 9
 
 pub struct Move {
     pub item: Item
@@ -217,6 +223,28 @@ pub struct State {
     /// Everything the last finish moved. Saved, so it can be undone after a restart too.
     pub log: Vec<Gone> = []
     pub log_unsaved: bool = false
+    /// When the last finish was. 0 until the main loop has looked at the clock.
+    pub log_at: i64 = 0
+    /// Newest first.
+    pub older: Vec<Finished> = []
+    /// The finish being undone: 0 is the last one, 1 the one before it.
+    pub undoing: u64 = 0
+    /// Files the last undo could not put back.
+    pub undo_left: Vec<Gone> = []
+    /// Everything you cut and finished so far.
+    pub drained: u64 = 0
+    pub drained_files: u64 = 0
+    /// Ask macOS to remind you every week.
+    pub remind: bool = false
+    pub find: ui.TextField = ui.TextField {}
+    pub hits: Vec<u64> = []
+    /// Words found in pictures, in lower case, by path.
+    pub words: Map<str, str> = Map.new()
+    /// Pictures that still have to be read.
+    pub unread: u64 = 0
+    pub reading_words: bool = false
+    pub words_answer: str = ""
+    pub words_seen: i64 = 0
     pub undo_answer: str = ""
     /// One line about how the last undo went.
     pub undo_note: str = ""
@@ -249,7 +277,12 @@ pub enum Msg {
     Back
     Toggle { ix: u64 }
     Finish
-    PutBack
+    PutBack { slot: u64 }
+    Search
+    Find(ui.FieldChange)
+    MarkHit { ix: u64 }
+    LookAt { ix: u64 }
+    Remind { on: bool }
     Folders
     Copies
     KeepThis { group: u64, ix: u64 }
@@ -1189,6 +1222,12 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.skipped = []
             s.undo_note = ""
             if !s.mover.running() {
+                if !s.log.is_empty() {
+                    let all: Vec<Finished> = [Finished { at: s.log_at, log: s.log.clone() }]
+                    for f in s.older { if all.len() < OLDER { all.push(f.clone()) } }
+                    s.older = move all
+                }
+                s.log_at = 0
                 s.log = []
                 s.log_unsaved = true
                 s.aside = 0
@@ -1213,12 +1252,29 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.screen = .Finishing
         }
         .OpenTrash => s.jobs.push(.OpenTrash)
-        .PutBack => if s.can_undo() {
+        .PutBack { slot } => if s.can_undo_at(slot) {
+            s.undoing = slot
             s.flying = .None
             s.undo_note = ""
             s.screen = .Undoing
-            s.jobs.push(.PutBack)
+            s.jobs.push(.PutBack { slot })
         }
+        .Search => if s.screen == .Swipe || s.screen == .Search {
+            s.flying = .None
+            s.renaming = false
+            s.screen = .Search
+            s.find.select_all()
+            s.search()
+            cmds.focus(ui.key("root").child("page").child("find").child("box"))
+        }
+        .Find(change) => { let _ = s.find.apply_change(change); s.search() }
+        .MarkHit { ix } => if s.screen == .Search && ix < s.items.len() {
+            s.items[ix].verdict = if s.items[ix].verdict == .Cut { Verdict.Undecided } else { Verdict.Cut }
+            s.history = []
+            s.unsaved = true
+        }
+        .LookAt { ix } => if ix < s.items.len() { s.jobs.push(.Look { ix }) }
+        .Remind { on } => { s.remind = on; s.settings_unsaved = true; s.jobs.push(.Remind { on }) }
         .Recheck => {
             for it in mut s.items { if it.verdict == .Keep && !it.leaving && !it.gone { it.verdict = .Undecided }; it.later = false }
             s.history = []
@@ -1236,7 +1292,107 @@ priv fn line_of(it: Item) -> str {
     if v.is_empty() || it.path.contains("\n") { "" } else { "$v\t${it.size}\t${it.mtime}\t${it.path}\n" }
 }
 
-pub fn State.can_undo(s: State) -> bool { !s.log.is_empty() && !s.mover.running() && s.to_trash.is_empty() && s.screen != .Undoing }
+pub fn State.can_undo(s: State) -> bool { s.can_undo_at(0) }
+
+/// 0 is the last finish, 1 the one before it, and so on.
+pub fn State.can_undo_at(s: State, slot: u64) -> bool { !s.finish_log(slot).is_empty() && !s.mover.running() && s.to_trash.is_empty() && s.screen != .Undoing }
+
+pub fn State.finish_log(s: State, slot: u64) -> Vec<Gone> {
+    if slot == 0 { s.log.clone() } else if slot <= s.older.len() { s.older[slot - 1].log.clone() } else { [] }
+}
+
+/// Leaves only these files in that finish. An empty one goes, except the last.
+pub fn State.keep_in_log(mut s: State, slot: u64, left: Vec<Gone>) {
+    if slot == 0 { s.log = left.clone() } else {
+        let all: Vec<Finished> = []
+        for i in 0..s.older.len() {
+            if i + 1 != slot { all.push(s.older[i].clone()) } else if !left.is_empty() { all.push(Finished { at: s.older[i].at, log: left.clone() }) }
+        }
+        s.older = move all
+    }
+    s.log_unsaved = true
+}
+
+/// One line with the time and the number of files, then the files as in `encode_log`.
+pub fn encode_older(all: Vec<Finished>) -> str {
+    let out: str = ""
+    for f in all { out.push("${f.at}\t${f.log.len()}\n${encode_log(f.log)}") }
+    out
+}
+
+pub fn read_older(text: str) -> Vec<Finished> {
+    let out: Vec<Finished> = []
+    let l = text.split("\n")
+    let i: u64 = 0
+    while i < l.len() {
+        let f = l[i].split("\t")
+        let n = if f.len() == 2 { std.num.parse_u64(f[1]) ?? 0 } else { 0 }
+        i += 1
+        if n == 0 || i + n * 4 > l.len() { continue }
+        let part: str = ""
+        for k in i..i + n * 4 { part.push("${l[k]}\n") }
+        i += n * 4
+        let log = read_log(part)
+        if !log.is_empty() && out.len() < OLDER { out.push(Finished { at: std.num.parse_i64(f[0]) ?? 0, log }) }
+    }
+    out
+}
+
+/// How much the jar holds: always the next round size above what is in it.
+pub fn jar_size(bytes: u64) -> u64 {
+    let most: u64 = 1_000_000_000
+    let fives = true
+    while most <= bytes { most = if fives { most * 5 } else { most * 2 }; fives = !fives }
+    most
+}
+
+/// Words you typed, all of which must be in the name, the folder or the picture.
+pub fn State.search(mut s: State) {
+    s.hits = []
+    let want: Vec<str> = []
+    for w in std.text.lower(s.find.value).split(" ") { if !w.is_empty() { want.push(w.clone()) } }
+    if want.is_empty() { return }
+    let out: Vec<u64> = []
+    let when: Map<u64, i64> = Map.new()
+    for i in 0..s.items.len() {
+        let it = s.items[i]
+        if it.gone || it.leaving { continue }
+        let name = std.text.lower("${it.name} ${folder_name(parent_of(it.path))}")
+        let seen = s.words.lookup(it.path) ?? ""
+        let all = true
+        for w in want { if !name.contains(w) && !seen.contains(w) { all = false; break } }
+        if all { out.push(i); when.insert(i, it.mtime) }
+    }
+    out.sort_by { a, b => (when.lookup(b) ?? 0).cmp(when.lookup(a) ?? 0) }
+    s.hits = move out
+}
+
+/// The words around what you looked for, or "" when it is in the name.
+pub fn State.snippet(s: State, ix: u64) -> str {
+    let seen = s.words.lookup(s.items[ix].path) ?? ""
+    for w in std.text.lower(s.find.value).split(" ") {
+        if w.is_empty() { continue }
+        let at = seen.find(w) catch { NotFound {} => continue }
+        let from = if at > 12 { at - 12 } else { 0 }
+        while !seen.is_char_boundary(from) { from -= 1 }
+        let to = std.num.min<u64>(seen.len(), from + 40)
+        while !seen.is_char_boundary(to) { to += 1 }
+        return "${if from > 0 { "…" } else { "" }}${seen[from..to]}${if to < seen.len() { "…" } else { "" }}"
+    }
+    ""
+}
+
+/// Pictures to read words from, screenshots first.
+pub fn State.pictures(s: State) -> str {
+    let shots: str = ""
+    let rest: str = ""
+    for it in s.items {
+        if it.gone || it.leaving || !is_photo(it.name) || it.size < 2000 || it.path.contains("\n") { continue }
+        let line = "${it.size}\t${it.mtime}\t${it.inode}\t${it.path}\n"
+        if it.source == .Screenshots { shots.push(line) } else { rest.push(line) }
+    }
+    "$shots$rest"
+}
 
 /// Four lines for each file: what it was, where from, where to, and the copy.
 pub fn encode_log(log: Vec<Gone>) -> str {
@@ -1465,6 +1621,9 @@ pub fn State.reading(s: State) -> bool {
 pub fn encode_settings(s: State) -> str {
     let out: str = if s.gore.off { "blood\toff\n" } else { "blood\ton\n" }
     out.push("sort\t${match s.order { .Biggest => "biggest", .Oldest => "oldest", .Newest => "newest" }}\n")
+    if s.remind { out.push("remind\ton\n") }
+    if s.drained_files > 0 { out.push("drained\t${s.drained}\t${s.drained_files}\n") }
+    if s.log_at > 0 { out.push("finished\t${s.log_at}\n") }
     for i in 0..s.favs.len() { if !s.favs[i].is_empty() { out.push("fav\t${i + 1}\t${s.favs[i]}\n") } }
     for sp in s.spots { out.push("${if sp.deep { "scan+" } else { "scan" }}\t${sp.path}\n") }
     out
@@ -1475,6 +1634,10 @@ pub fn read_settings(mut s: State, text: str) {
         if line == "blood\toff" { s.gore.off = true }
         if line == "sort\toldest" { s.order = .Oldest }
         if line == "sort\tnewest" { s.order = .Newest }
+        let f = line.split("\t")
+        if line == "remind\ton" { s.remind = true }
+        if f.len() == 3 && f[0] == "drained" { s.drained = std.num.parse_u64(f[1]) ?? 0; s.drained_files = std.num.parse_u64(f[2]) ?? 0 }
+        if f.len() == 2 && f[0] == "finished" { s.log_at = std.num.parse_i64(f[1]) ?? 0 }
         for k in 0..FAVS { let head = "fav\t${k + 1}\t"; if line.starts_with("$head/") { s.set_fav(k, line[head.len()..line.len()].clone()) } }
         if line.starts_with("scan\t/") { let _ = s.add_spot(line[5..line.len()].clone()) }
         if line.starts_with("scan+\t/") && s.add_spot(line[6..line.len()].clone()) { s.spots[s.spots.len() - 1].deep = true }

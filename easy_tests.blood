@@ -1,7 +1,7 @@
 /// Easy cuts: what counts as unpacked, installed or unfinished, and what must never be offered.
 namespace bleedout
 
-priv fn put(mut b: Vec<u8>, v: u64, n: u64) { for k in 0..n { b.push(((v >> (8 * k)) & 255).to_u8()) } }
+priv fn put(mut b: Vec<u8>, v: u64, n: u64) { for k in 0..n { b.push(if k > 7 { 0 } else { ((v >> (8 * k)) & 255).to_u8() }) } }
 
 /// A zip with only the list at its end, which is all Bleedout reads. Packed on 2026-11-05.
 priv fn fake_zip(files: Vec<(str, u64)>, flag: u64) -> Vec<u8> {

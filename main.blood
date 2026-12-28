@@ -30,7 +30,8 @@ priv fn thumbs_wanted(s: State) -> Vec<u64> {
         if s.flying is .Some(c) { for i in s.faces_of(c) { out.push(i) } }
     }
     if s.screen == .Alike { for g in s.alike { for i in g.all { out.push(i) } } }
-    if s.screen == .Easy { return s.easy_rows.clone() }
+    if s.screen == .Easy { return [] }
+    if s.screen == .Search { return s.hits.slice(0, std.num.min<u64>(MOST_HITS, s.hits.len())) }
     if s.screen == .Copies { for g in s.copies { out.push(g.keep) } }
     out
 }
@@ -69,7 +70,8 @@ pub fn do_jobs(p: Places, mut s: State) needs { std.sys.Process, std.sys.Fs, ui.
     for j in jobs { match j {
         .Look { ix } => if ix >= PACK { open_folder(s.packs[ix - PACK].path) } else { look(s.items[ix]) }
         .OpenTrash => open_trash(p)
-        .PutBack => start_undo(p, mut s)
+        .PutBack { slot } => { s.undoing = slot; start_undo(p, mut s) }
+        .Remind { on } => set_reminder(p, mut s, on)
         .Pick { slot } => pick_folder(mut s, slot)
         .AddSpot => pick_spots(p, mut s)
         .PickFav { slot } => pick_fav(mut s, slot)
@@ -89,6 +91,9 @@ pub fn pump(p: Places, mut s: State, mut l: Loader, mut win: ui.Window) -> bool
         l.asked = Set.new()
         return take_undo(p, mut s)
     }
+    if s.log_at == 0 && !s.log.is_empty() { s.log_at = std.sys.Clock.wall().ns; s.settings_unsaved = true }
+    if s.screen == .Search && s.words_answer.is_empty() { start_words(p, mut s) }
+    if s.screen == .Search && take_words(p, mut s) { changed = true }
     if s.log_unsaved && save_log(p, s) { s.log_unsaved = false }
     if s.unsaved && save(p, s) { s.unsaved = false }
     if s.rules_unsaved && save_rules(p, s) { s.rules_unsaved = false }
@@ -132,8 +137,10 @@ pub fn pump(p: Places, mut s: State, mut l: Loader, mut win: ui.Window) -> bool
                 if got { changed = true; break }
             }
         }
-        .Review | .Copies | .Alike | .Easy => {
+        .Review | .Copies | .Alike | .Easy | .Search => {
             if !s.pics.is_empty() { drop_pics(mut s.pics, [], mut win) }
+            // Every search shows other pictures, so the old ones make room.
+            if s.screen == .Search && s.thumbs.len() > MOST_HITS { let now = thumbs_wanted(s); drop_pics(mut s.thumbs, now, mut win) }
             let started: u64 = 0
             for ix in thumbs_wanted(s) {
                 if s.thumbs.len() >= MAX_THUMBS || started >= 6 { break }
@@ -161,7 +168,7 @@ pub fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     })
     if busy(s) { sh.every("pump", std.time.millis(30), .Tick) }
     else if s.mover.running() || s.reading() { sh.every("pump", std.time.millis(100), .Tick) }
-    else if s.looking_for_copies || s.looking_alike || s.looking_easy { sh.every("pump", std.time.millis(250), .Tick) }
+    else if (s.screen == .Search && s.reading_words) || s.looking_for_copies || s.looking_alike || s.looking_easy { sh.every("pump", std.time.millis(250), .Tick) }
     let ms = s.gore.every_ms().to_i64()
     if ms > 0 { sh.every("blood", std.time.millis(ms), .Tick) }
     sh.on_change { info => .Focus { on: info.focused } }
@@ -175,6 +182,8 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         if undo_cli() is .Some(code) { return code }
         if similar_cli() is .Some(code) { return code }
         if easy_cli() is .Some(code) { return code }
+        if words_cli() is .Some(code) { return code }
+        if remind_cli() is .Some(code) { return code }
         let p = places() catch { std.sys.IoError { path, .. } => {
             std.sys.Stdio.eprintln("Bleedout can't write to $path")
             return 1
@@ -182,6 +191,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         let s = load(p)
         s.recount = true
         s.gore.calm = reduce_motion()
+        check_reminder(p, s)
         let l = Loader {}
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         defer r.close()

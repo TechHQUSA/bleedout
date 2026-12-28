@@ -279,8 +279,9 @@ priv fn draw_swipe(s: State, mut v: ui.View<Msg>) {
             else { v.button_styled("look", "Quick Look", v.style(button_style(LINE, LINE_HI)), .Look) }
             v.button_styled("keep", "Keep  →", v.style(button_style(BONE, BONE_HI)), .Keep)
         }
-        v.row("order", ui.Box { align: .Center, justify: .End }) { mut v =>
-            v.button_styled("sort", match s.order { .Biggest => "Biggest first", .Oldest => "Oldest first", .Newest => "Newest first" }, v.style(button_style(LINE, LINE_HI)), .Sort)
+        v.row("order", ui.Box { align: .Center, justify: .End, gap: 8.0 }) { mut v =>
+            v.button_styled("search", "Search", v.style(button_style(LINE, LINE_HI)), .Search)
+            v.button_styled("sort", match s.order { .Biggest => "Biggest", .Oldest => "Oldest", .Newest => "Newest" }, v.style(button_style(LINE, LINE_HI)), .Sort)
         }
     }
     if s.renaming {
@@ -294,6 +295,7 @@ priv fn draw_swipe(s: State, mut v: ui.View<Msg>) {
     v.key(.Char { ch: '4' }, ui.Mods {}, .SendTo { slot: 3 })
     v.key(.Char { ch: '5' }, ui.Mods {}, .SendTo { slot: 4 })
     v.key(.Char { ch: 'r' }, ui.Mods {}, .Rename)
+    v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Search)
     v.key(.Left, ui.Mods {}, .Cut)
     v.key(.Right, ui.Mods {}, .Keep)
     v.key(.Up, ui.Mods {}, .Later)
@@ -501,6 +503,53 @@ priv fn draw_easy(s: State, mut v: ui.View<Msg>) {
     v.key(.Escape, ui.Mods {}, .Back)
 }
 
+/// Results on the search screen. More than this only means you have to type another word.
+pub const MOST_HITS: u64 = 60
+
+priv fn hit(s: State, ix: u64, mut v: ui.View<Msg>) {
+    let it = s.items[ix]
+    let cut = it.verdict == .Cut
+    let st = v.style(ui.Style { bg: .Some(rgb(if cut { WOUND } else { CARD })), radius: 10.0, border_w: 2.0, border: .Some(rgb(if cut { RED } else { LINE })), pad: ui.Insets.all(10.0) })
+    v.col("h$ix", ui.Box { w: .Fixed { pt: SHOT }, h: .Fixed { pt: 224.0 }, gap: 4.0, style: st }) { mut v =>
+        v.col("face", ui.Box { h: .Fixed { pt: 110.0 }, align: .Center, justify: .Center }) { mut v => face_of(s, s.thumbs, ix, SHOT - 20.0, 110.0, 64.0, mut v) }
+        v.text("name", shorten(it.name, 22), v.style(type_style(12.0, ui.FACE_MEDIUM, TEXT)))
+        let near = s.snippet(ix)
+        v.text("near", shorten(if near.is_empty() { "${human(it.size)}, ${folder_name(parent_of(it.path))}" } else { near }, 24), v.style(type_style(12.0, ui.FACE_REGULAR, if near.is_empty() { SOFT } else { BONE })))
+        v.row("acts", ui.Box { h: .Fixed { pt: 34.0 }, align: .End, gap: 6.0 }) { mut v =>
+            v.button_styled("look", "Look", v.style(small_button(LINE, LINE_HI)), .LookAt { ix })
+            if cut { v.button_styled("cut", "✓ Cut, undo", v.style(small_button(LINE, LINE_HI)), .MarkHit { ix }) }
+            else { v.button_styled("cut", "Cut", v.style(small_button(RED, RED_HI)), .MarkHit { ix }) }
+        }
+    }
+}
+
+priv fn draw_search(s: State, mut v: ui.View<Msg>) {
+    let cuts = s.count(.Cut) + s.moves()
+    v.row("find", ui.Box { align: .Center, gap: 10.0, pad: ui.Insets { left: 22.0, top: 4.0, right: 22.0, bottom: 6.0 } }) { mut v =>
+        let st = ui.Style { bg: .Some(rgb(MATTE)), border_w: 1.0, border: .Some(rgb(LINE_HI)), radius: 9.0, pad: ui.Insets.xy(12.0, 8.0), ..type_style(16.0, ui.FACE_MEDIUM, TEXT) }
+        v.text_field("box", "Search names, folders and words in pictures", s.find, ui.FieldSpec { h: .Fixed { pt: 40.0 }, style: v.style(st) }, |move c| Msg.Find(move c))
+        v.button_styled("back", "Back", v.style(button_style(LINE, LINE_HI)), .Back)
+        if cuts > 0 { v.button_styled("review", "Review ${files(cuts)}", v.style(button_style(LINE, LINE_HI)), .Review) }
+    }
+    let n = s.hits.len()
+    let typed = !s.find.value.trim().is_empty()
+    v.row("say", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+        v.text("n", if !typed { "Type part of a name, or a word you remember from a picture." } else if n > MOST_HITS { "$n files. These are the newest $MOST_HITS." } else { files(n) }, v.style(type_style(13.0, ui.FACE_REGULAR, SOFT)))
+        if s.reading_words { v.text("w", if s.unread == 0 { "Reading the words in your pictures" } else { "Reading the words in your pictures, ${s.unread} to go" }, v.style(type_style(13.0, ui.FACE_REGULAR, SOFT))) }
+    }
+    let all = s.hits.view_of()
+    let shown = std.num.min<u64>(MOST_HITS, n)
+    let cols = std.num.max<u64>(1, ((v.width() - 44.0 + 12.0) / (SHOT + 12.0)).to_u64())
+    v.scroll("hits", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(22.0, 8.0) }) { mut v =>
+        let at: u64 = 0
+        while at < shown {
+            v.row_ix(at / cols, ui.Box { gap: 12.0 }) { mut v => for i in at..std.num.min<u64>(at + cols, shown) { hit(s, all[i], mut v) } }
+            at += cols
+        }
+    }
+    v.key(.Escape, ui.Mods {}, .Back)
+}
+
 const SHOT: f32 = 176.0
 
 /// One photo in a set. Click it to cut it or to take that back.
@@ -668,16 +717,30 @@ priv fn draw_folders(s: State, mut v: ui.View<Msg>) {
                 v.button_styled("pick", if dest.is_empty() { "Choose folder" } else { "Change" }, v.style(button_style(LINE, LINE_HI)), .Pick { slot: i })
             }
         }
-        if s.can_undo() {
-            section(mut v, "last", "Last finish", "Put every file back where it was, from the Trash and from the folders they moved to.")
+        if s.can_undo() || s.can_undo_at(1) {
+            section(mut v, "last", "Undo a finish", "Put every file back where it was, from the Trash and from the folders they moved to. This works until you empty the Trash.")
             let st = v.style(ui.Style { bg: .Some(rgb(CARD)), radius: 10.0, pad: ui.Insets.xy(16.0, 10.0) })
-            v.row("undo", ui.Box { h: .Fixed { pt: 60.0 }, align: .Center, gap: 12.0, style: st }) { mut v =>
-                v.col("words", ui.Box { gap: 3.0 }) { mut v =>
-                    v.text("k", "${files(s.log.len())}, ${human(log_bytes(s.log))}", v.style(type_style(14.0, ui.FACE_SEMIBOLD, TEXT)))
-                    v.text("n", names_of(gone_names(s.log)), v.style(type_style(12.0, ui.FACE_REGULAR, SOFT)))
+            for k in 0..s.older.len() + 1 {
+                if !s.can_undo_at(k) { continue }
+                let log = s.finish_log(k)
+                let at = if k == 0 { s.log_at } else { s.older[k - 1].at }
+                v.row("undo$k", ui.Box { h: .Fixed { pt: 60.0 }, align: .Center, gap: 12.0, style: st }) { mut v =>
+                    v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                        v.text("k", "${if k == 0 { "Last finish" } else { "Earlier finish" }}${if at > 0 { ", ${day(at)}" } else { "" }}: ${files(log.len())}, ${human(log_bytes(log))}", v.style(type_style(14.0, ui.FACE_SEMIBOLD, TEXT)))
+                        v.text("n", names_of(gone_names(log)), v.style(type_style(12.0, ui.FACE_REGULAR, SOFT)))
+                    }
+                    v.button_styled("go", "Put them back", v.style(button_style(LINE, LINE_HI)), .PutBack { slot: k })
                 }
-                v.button_styled("go", "Put them back", v.style(button_style(LINE, LINE_HI)), .PutBack)
             }
+        }
+        section(mut v, "week", "Reminder", "A short message when files are waiting. It only counts them.")
+        let week_st = v.style(ui.Style { bg: .Some(rgb(CARD)), radius: 10.0, pad: ui.Insets.xy(16.0, 10.0) })
+        v.row("remind", ui.Box { h: .Fixed { pt: 60.0 }, align: .Center, gap: 12.0, style: week_st }) { mut v =>
+            v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                v.text("k", "Weekly reminder", v.style(type_style(14.0, ui.FACE_SEMIBOLD, TEXT)))
+                v.text("n", if s.remind { "On. Every Sunday at 17:00, for Downloads and screenshots." } else { "Off" }, v.style(type_style(12.0, ui.FACE_REGULAR, SOFT)))
+            }
+            v.button_styled("switch", if s.remind { "Turn off" } else { "Turn on" }, v.style(button_style(LINE, LINE_HI)), .Remind { on: !s.remind })
         }
         section(mut v, "look", "Appearance", "How Bleedout looks.")
         let card_st = v.style(ui.Style { bg: .Some(rgb(CARD)), radius: 10.0, pad: ui.Insets.xy(16.0, 10.0) })
@@ -722,14 +785,14 @@ priv fn draw_done(s: State, mut v: ui.View<Msg>) {
             return
         }
         if s.screen == .Undoing {
-            message(mut v, "Putting ${files(s.log.len())} back", "Each one goes back to the folder it came from.")
+            message(mut v, "Putting ${files(s.finish_log(s.undoing).len())} back", "Each one goes back to the folder it came from.")
             return
         }
         if !s.undo_note.is_empty() {
-            message(mut v, s.undo_note, if s.log.is_empty() { "They have the choices you gave them, so you can change your mind." } else { "Something else has the old name now, the drive is away, or the Trash was emptied." })
-            if !s.log.is_empty() { v.text("left", names_of(gone_names(s.log)), small) }
+            message(mut v, s.undo_note, if s.undo_left.is_empty() { "They have the choices you gave them, so you can change your mind." } else { "Something else has the old name now, the drive is away, or the Trash was emptied." })
+            if !s.undo_left.is_empty() { v.text("left", names_of(gone_names(s.undo_left)), small) }
             v.row("acts", ui.Box { w: .Hug, gap: 10.0, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
-                if !s.log.is_empty() { v.button_styled("undo", "Try again", v.style(button_style(LINE, LINE_HI)), .PutBack) }
+                if !s.undo_left.is_empty() { v.button_styled("undo", "Try again", v.style(button_style(LINE, LINE_HI)), .PutBack { slot: s.undoing }) }
                 v.button_styled("more", "Keep sorting", v.style(button_style(BONE, BONE_HI)), .Back)
             }
             return
@@ -740,6 +803,10 @@ priv fn draw_done(s: State, mut v: ui.View<Msg>) {
             else if s.trashed == 0 && s.aside > m.aside { "${files(s.aside - m.aside)} moved to Bleedout Trash" } else if s.trashed > 0 { "${files(s.trashed)} moved to the Trash" }
             else if m.running() { "Moving your files" }
             else if m.moved > 0 { "${files(m.moved)} moved to $where" } else { "Nothing was moved" }
+        // The jar needs room. In a low window the words are enough.
+        if s.drained_files > 0 && !m.running() && v.height() > 640.0 {
+            gore_jar(s.gore, (s.drained.to_f64() / jar_size(s.drained).to_f64()).to_f32(), mut v)
+        }
         let freed = s.trashed_bytes + m.moved_bytes - m.aside_bytes
         message(mut v, title, if freed > 0 { "Empty the Trash to get ${human(freed)} back." } else if m.running() { "The originals stay here until each copy is checked." } else if s.aside > 0 { "Nothing was deleted." } else { "Nothing left this Mac." })
         if m.running() {
@@ -752,6 +819,7 @@ priv fn draw_done(s: State, mut v: ui.View<Msg>) {
         } else if m.moved > 0 && s.trashed > 0 {
             v.text("moved", "${files(m.moved)} moved to $where.", small)
         }
+        if s.drained_files > 0 && !m.running() { v.text("jar-words", "${human(s.drained)} drained so far, from ${files(s.drained_files)}.${if s.gore.off { "" } else { " The jar holds ${human(jar_size(s.drained))}." }}", small) }
         if m.named > 0 && (m.moved > 0 || s.trashed > 0 || s.aside > 0) { v.text("named", "${files(m.named)} got a new name.", small) }
         if s.aside > 0 {
             v.text("aside", "${files(s.aside)} went to a folder named Bleedout Trash in ${names_of(folder_names(s.aside_in))}, because that drive has no Trash. Delete that folder to free ${human(s.aside_bytes)}.", small)
@@ -762,7 +830,7 @@ priv fn draw_done(s: State, mut v: ui.View<Msg>) {
         if !m.stuck.is_empty() { v.text("stuck", "Kept, but not moved: ${names_of(m.stuck)}", small) }
         if !s.skipped.is_empty() { v.text("skip", "Not trashed, because they changed or could not be moved: ${names_of(s.skipped)}", small) }
         v.row("acts", ui.Box { w: .Hug, gap: 10.0, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
-            if s.can_undo() { v.button_styled("undo", "Undo all of it", v.style(button_style(LINE, LINE_HI)), .PutBack) }
+            if s.can_undo() { v.button_styled("undo", "Undo all of it", v.style(button_style(LINE, LINE_HI)), .PutBack { slot: 0 }) }
             v.button_styled("open", "Open Trash", v.style(button_style(LINE, LINE_HI)), .OpenTrash)
             v.button_styled("more", "Keep sorting", v.style(button_style(BONE, BONE_HI)), .Back)
         }
@@ -782,6 +850,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 .Copies => draw_copies(s, mut v)
                 .Alike => draw_alike(s, mut v)
                 .Easy => draw_easy(s, mut v)
+                .Search => draw_search(s, mut v)
                 .Finishing | .Done | .Undoing => draw_done(s, mut v)
             }
         }
