@@ -87,7 +87,7 @@ pub struct Pic {
 
 /// Things the user asked for that touch the disk. The main loop does them.
 @derive(Copy, Eq)
-pub enum Job { Look { ix: u64 }, OpenTrash, PutBack, Pick { slot: u64 }, AddSpot }
+pub enum Job { Look { ix: u64 }, OpenTrash, PutBack, Pick { slot: u64 }, AddSpot, PickFav { slot: u64 } }
 
 /// One file that left its place in the last finish, so it can come back.
 pub struct Gone {
@@ -101,7 +101,23 @@ pub struct Gone {
     pub copy: str = ""
 }
 
-pub struct Move { pub item: Item, pub dest: str }
+pub struct Move {
+    pub item: Item
+    pub dest: str
+    /// The new name. Empty keeps the old one.
+    pub name: str = ""
+    /// The folder that must be there already. Folders below it are made when needed. Empty means `dest` itself.
+    pub root: str = ""
+}
+
+pub fn Move.new_name(m: Move) -> str { if m.name.is_empty() { m.item.name.clone() } else { m.name.clone() } }
+pub fn Move.base(m: Move) -> str { if m.root.is_empty() { m.dest.clone() } else { m.root.clone() } }
+
+/// What you chose for one kept file, beyond the rule for its type. Empty parts mean you chose nothing there.
+pub struct Plan { pub to: str = "", pub root: str = "", pub name: str = "" }
+
+/// Folders you can send a file to with the keys 1 to 5.
+pub const FAVS: u64 = 5
 
 /// One file on its way. `status` is the file its background script answers in.
 pub struct Lane { pub job: Move, pub status: str, pub trashing: bool = false, pub landed: str = "" }
@@ -118,6 +134,9 @@ pub struct Mover {
     pub total_bytes: u64 = 0
     pub moved: u64 = 0
     pub moved_bytes: u64 = 0
+    /// Files that only got a new name. Nothing left the folder, so they free no space.
+    pub named: u64 = 0
+    pub named_bytes: u64 = 0
     /// Originals that went to "Bleedout Trash" instead of the Trash.
     pub aside: u64 = 0
     pub aside_bytes: u64 = 0
@@ -125,6 +144,7 @@ pub struct Mover {
     pub offline: Vec<str> = []
 }
 
+pub fn Mover.done(m: Mover) -> u64 { m.moved + m.named + m.stuck.len() }
 pub fn Mover.running(m: Mover) -> bool { !m.waiting.is_empty() || !m.lanes.is_empty() }
 
 pub struct State {
@@ -154,6 +174,13 @@ pub struct State {
     pub jobs: Vec<Job> = []
     pub rules: Vec<Rule> = []
     pub rules_unsaved: bool = false
+    /// One path for each of the keys 1 to 5. Empty slots are "".
+    pub favs: Vec<str> = []
+    /// Your choices for single files, by path.
+    pub plans: Map<str, Plan> = Map.new()
+    /// The card on top is getting a new name, typed in `draft`.
+    pub renaming: bool = false
+    pub draft: ui.TextField = ui.TextField {}
     pub types: Vec<TypeRow> = []
     pub review: Vec<u64> = []
     pub copies: Vec<CopyGroup> = []
@@ -194,7 +221,6 @@ pub struct State {
     pub problem: str = ""
 }
 
-@derive(Copy)
 pub enum Msg {
     Cut
     Keep
@@ -230,6 +256,13 @@ pub enum Msg {
     KeepGroup { group: u64 }
     Pick { slot: u64 }
     Unpick { slot: u64 }
+    SendTo { slot: u64 }
+    PickFav { slot: u64 }
+    DropFav { slot: u64 }
+    Rename
+    Edit(ui.FieldChange)
+    RenameDone
+    RenameCancel
     AddSpot
     DropSpot { slot: u64 }
     RetrySpot { slot: u64 }
@@ -323,11 +356,62 @@ pub fn place_name(it: Item) -> str {
 
 pub fn folder_name(dest: str) -> str { std.path.file_name(dest) ?? dest.clone() }
 
-/// True for a kept file whose type has a folder it isn't in yet.
+pub fn State.fav(s: State, slot: u64) -> str { if slot < s.favs.len() { s.favs[slot].clone() } else { "" } }
+
+pub fn State.set_fav(mut s: State, slot: u64, path: str) {
+    while s.favs.len() < FAVS { s.favs.push("") }
+    if slot < FAVS { s.favs[slot] = path.clone(); s.settings_unsaved = true }
+}
+
+pub fn State.has_favs(s: State) -> bool { for f in s.favs { if !f.is_empty() { return true } }; false }
+
+/// The name without its extension.
+pub fn stem_of(name: str) -> str {
+    let e = ext_of(name)
+    if e.is_empty() || name.len() <= e.len() + 1 { name.clone() } else { name[0..name.len() - e.len() - 1].clone() }
+}
+
+/// Turns what you typed into a safe file name with the old extension. "" means the name stays as it is.
+pub fn clean_name(typed: str, old: str) -> str {
+    let t = std.text.replace(std.text.replace(typed, "/", "-"), ":", "-")
+    let t = std.text.replace(t, "\n", " ").trim().clone()
+    // A dot in front would hide the file.
+    while t.starts_with(".") { t = t[1..t.len()].trim().clone() }
+    if t.is_empty() { return "" }
+    while t.len() > 200 { let end = t.len() - 1; while !t.is_char_boundary(end) { end -= 1 }; t = t[0..end].clone() }
+    let end = old[stem_of(old).len()..old.len()].clone()
+    let out = "$t$end"
+    if out == old { "" } else { out }
+}
+
+/// What you chose for this file. It only counts while the file is kept.
+pub fn State.plan_of(s: State, it: Item) -> Plan {
+    if it.verdict != .Keep { return Plan {} }
+    match s.plans.lookup(it.path) { .Some(p) => p.clone(), .None => Plan {} }
+}
+
+pub fn State.name_after(s: State, it: Item) -> str {
+    let n = s.plan_of(it).name
+    if n.is_empty() { it.name.clone() } else { n }
+}
+
+/// The folder this file goes to when it is kept, or "" when nothing happens to it.
+/// A folder you chose for the file wins over the rule for its type.
+pub fn State.target(s: State, it: Item) -> str {
+    let p = s.plan_of(it)
+    let home = parent_of(it.path)
+    let d = p.to.clone()
+    if d.is_empty() {
+        d = s.dest(type_key(it))
+        if d.is_empty() || it.path.starts_with("$d/") { d = home.clone() }
+    }
+    if d == home && (p.name.is_empty() || p.name == it.name) { "" } else { d }
+}
+
+/// True for a kept file that still has to move or get its new name.
 pub fn State.will_move(s: State, ix: u64) -> bool {
     if s.items[ix].verdict != .Keep || s.items[ix].leaving || s.items[ix].gone { return false }
-    let d = s.dest(type_key(s.items[ix]))
-    !d.is_empty() && !s.items[ix].path.starts_with("$d/")
+    !s.target(s.items[ix]).is_empty()
 }
 
 pub fn State.moves(s: State) -> u64 {
@@ -680,6 +764,7 @@ pub fn State.rebuild_queue(mut s: State) {
     s.pos = 0
     s.drag = 0.0
     s.lift = 0.0
+    s.renaming = false
     s.flying = .None
 }
 
@@ -774,7 +859,7 @@ pub fn State.cut_bytes(s: State) -> u64 {
 /// Returns the card, or `.None` when the pile is empty.
 pub fn State.decide(mut s: State, v: Verdict) -> Option<u64> {
     let .Some(card) = s.current() else { return .None }
-    for i in s.files_of(card) { s.items[i].verdict = v }
+    for i in s.files_of(card) { s.items[i].verdict = v; let _ = s.plans.remove(s.items[i].path) }
     s.step_past(card)
     .Some(card)
 }
@@ -792,6 +877,7 @@ priv fn State.step_past(mut s: State, card: u64) {
     s.pos += 1
     s.drag = 0.0
     s.lift = 0.0
+    s.renaming = false
     s.flying = .Some(card)
     s.fly_seq += 1
     s.unsaved = true
@@ -821,7 +907,8 @@ pub fn State.split(mut s: State) {
 /// Puts the last decided card back on top, even if the filter changed since.
 pub fn State.undo(mut s: State) -> Option<u64> {
     let .Some(card) = (try s.history.pop()).ok() else { return .None }
-    for i in s.files_of(card) { s.items[i].verdict = .Undecided; s.items[i].later = false }
+    for i in s.files_of(card) { s.items[i].verdict = .Undecided; s.items[i].later = false; let _ = s.plans.remove(s.items[i].path) }
+    s.renaming = false
     s.flying = .None
     s.drag = 0.0
     s.lift = 0.0
@@ -848,6 +935,30 @@ priv fn fling(mut s: State, v: Verdict, mut cmds: ui.Cmds<Msg>) {
     cmds.after(std.time.millis(320), .Landed { seq: s.fly_seq })
 }
 
+pub fn name_id(ix: u64) -> ui.Id { card_id(ix).child("facts").child("title").child("new") }
+
+/// Keeps the card on top, with the folder in `slot` (when it is below 5) and the name you typed (when you did).
+/// A whole folder keeps its own name and the folders inside it.
+priv fn keep_with(mut s: State, slot: u64, mut cmds: ui.Cmds<Msg>) {
+    let .Some(card) = s.current() else { return }
+    let fav = s.fav(slot)
+    let above = if card >= PACK { parent_of(s.packs[card - PACK].path) } else { "" }
+    let made: Vec<(str, Plan)> = []
+    for i in s.files_of(card) {
+        let it = s.items[i]
+        let to = fav.clone()
+        if !fav.is_empty() && card >= PACK {
+            let dir = parent_of(it.path)
+            to = "$fav/${dir[(if above == "/" { 1 } else { above.len() + 1 })..dir.len()]}"
+        }
+        let name = if s.renaming { clean_name(s.draft.value, it.name) } else { "" }
+        if !to.is_empty() || !name.is_empty() { made.push((it.path.clone(), Plan { to, root: fav.clone(), name })) }
+    }
+    if s.renaming { cmds.focus(ui.Id.none()) }
+    fling(mut s, .Keep, mut cmds)
+    for m in made { s.plans.insert(m.0.clone(), m.1.clone()) }
+}
+
 priv fn put_off_card(mut s: State, mut cmds: ui.Cmds<Msg>) {
     let .Some(card) = s.put_off() else { return }
     cmds.animate(card_id(card), .Y, -1300.0, motion.SETTLE)
@@ -866,6 +977,24 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match msg {
         .Cut => if s.screen == .Swipe { fling(mut s, .Cut, mut cmds) }
         .Keep => if s.screen == .Swipe { fling(mut s, .Keep, mut cmds) }
+        .SendTo { slot } => if s.screen == .Swipe && slot < FAVS && s.current() is .Some(_) {
+            // The first time, the key asks which folder it stands for.
+            if s.fav(slot).is_empty() { s.jobs.push(.PickFav { slot }) } else { keep_with(mut s, slot, mut cmds) }
+        }
+        .PickFav { slot } => if slot < FAVS { s.jobs.push(.PickFav { slot }) }
+        .DropFav { slot } => s.set_fav(slot, "")
+        .Rename => if s.screen == .Swipe && !s.renaming && s.current() is .Some(ix) {
+            if ix >= PACK { return }
+            s.renaming = true
+            s.draft = ui.TextField {}
+            s.draft.set(stem_of(s.items[ix].name))
+            s.draft.select_all()
+            settle_back(mut s, mut cmds)
+            cmds.focus(name_id(ix))
+        }
+        .Edit(change) => if s.renaming { let _ = s.draft.apply_change(change) }
+        .RenameDone => if s.renaming { keep_with(mut s, FAVS, mut cmds) }
+        .RenameCancel => if s.renaming { s.renaming = false; cmds.focus(ui.Id.none()) }
         .Undo => if s.screen == .Swipe {
             if s.undo() is .Some(ix) { cmds.animate(card_id(ix), .X, 0.0, motion.SNAP); cmds.animate(card_id(ix), .Y, 0.0, motion.SNAP) }
         }
@@ -1028,11 +1157,12 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             for i in 0..s.items.len() {
                 if s.items[i].gone { continue }
                 if s.items[i].verdict == .Cut { s.to_trash.push(i) } else if s.will_move(i) {
-                    let dest = s.dest(type_key(s.items[i]))
+                    let dest = s.target(s.items[i])
+                    let plan = s.plan_of(s.items[i])
                     s.items[i].leaving = true
                     s.mover.total += 1
                     s.mover.total_bytes += s.items[i].size
-                    s.mover.waiting.push(Move { item: s.items[i].clone(), dest })
+                    s.mover.waiting.push(Move { item: s.items[i].clone(), dest, name: plan.name.clone(), root: if plan.to.is_empty() { "" } else { plan.root.clone() } })
                 }
             }
             // Small files first, so most of them are done early.
@@ -1102,6 +1232,39 @@ pub fn encode(s: State) -> str {
     let out: str = ""
     for it in s.items { if !it.gone { out.push(line_of(it)) } }
     out.push(s.parked)
+    out
+}
+
+/// Three lines after the path for each file with a plan of its own. Plans for files that are gone, or no longer kept,
+/// are left out. Those for files that aren't loaded stay as long as their choice waits.
+pub fn encode_plans(s: State) -> str {
+    let out: str = ""
+    let left: Map<str, Plan> = Map.new()
+    for (k, v) in s.plans.entries() { left.insert(k.clone(), v.clone()) }
+    if left.is_empty() { return out }
+    for it in s.items {
+        if left.lookup(it.path) is .Some(p) && !it.gone {
+            if it.verdict == .Keep { out.push(plan_lines(it.path, p)) }
+            let _ = left.remove(it.path)
+        }
+    }
+    for line in s.parked.lines() { let path = saved_path(line); if left.lookup(path) is .Some(p) { out.push(plan_lines(path, p)); let _ = left.remove(path) } }
+    out
+}
+
+priv fn plan_lines(path: str, p: Plan) -> str {
+    let text = "$path\n${p.to}\n${p.root}\n${p.name}\n"
+    if text.split("\n").len() == 5 { text } else { "" }
+}
+
+pub fn read_plans(text: str) -> Map<str, Plan> {
+    let out: Map<str, Plan> = Map.new()
+    let l = text.split("\n")
+    let i: u64 = 0
+    while i + 3 < l.len() {
+        if l[i].starts_with("/") { out.insert(l[i].clone(), Plan { to: l[i + 1].clone(), root: l[i + 2].clone(), name: l[i + 3].clone() }) }
+        i += 4
+    }
     out
 }
 
@@ -1260,6 +1423,7 @@ pub fn State.reading(s: State) -> bool {
 pub fn encode_settings(s: State) -> str {
     let out: str = if s.gore.off { "blood\toff\n" } else { "blood\ton\n" }
     out.push("sort\t${match s.order { .Biggest => "biggest", .Oldest => "oldest", .Newest => "newest" }}\n")
+    for i in 0..s.favs.len() { if !s.favs[i].is_empty() { out.push("fav\t${i + 1}\t${s.favs[i]}\n") } }
     for sp in s.spots { out.push("${if sp.deep { "scan+" } else { "scan" }}\t${sp.path}\n") }
     out
 }
@@ -1269,6 +1433,7 @@ pub fn read_settings(mut s: State, text: str) {
         if line == "blood\toff" { s.gore.off = true }
         if line == "sort\toldest" { s.order = .Oldest }
         if line == "sort\tnewest" { s.order = .Newest }
+        for k in 0..FAVS { let head = "fav\t${k + 1}\t"; if line.starts_with("$head/") { s.set_fav(k, line[head.len()..line.len()].clone()) } }
         if line.starts_with("scan\t/") { let _ = s.add_spot(line[5..line.len()].clone()) }
         if line.starts_with("scan+\t/") && s.add_spot(line[6..line.len()].clone()) { s.spots[s.spots.len() - 1].deep = true }
     }

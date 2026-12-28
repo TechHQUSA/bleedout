@@ -74,6 +74,7 @@ pub fn load(p: Places) -> State needs { std.sys.Fs } {
     let extra = "${p.home}/Pictures/Screenshots"
     if std.sys.Fs.exists(extra) ?? false { if (try scan_dir(mut s.items, extra, true)).is_ok() { read_shots.push(extra) } }
     let saved = std.sys.Fs.read_text("${p.data}/decisions.tsv") ?? ""
+    s.plans = read_plans(std.sys.Fs.read_text("${p.data}/plans.tsv") ?? "")
     restore(mut s, saved)
     s.forget_missing(read, read_shots)
     read_settings(mut s, std.sys.Fs.read_text("${p.data}/settings.tsv") ?? "")
@@ -182,7 +183,7 @@ const SCAN_SH: str = r#"( if /usr/bin/perl -e 'alarm 150; exec @ARGV' "$1" --sca
 /// Reads added folders in the background, because a network folder can take seconds. Returns true when one arrived.
 /// Nothing arrives while you review or finish: a file must not join a list you have already checked.
 pub fn spot_step(p: Places, mut s: State) -> bool needs { std.sys.Fs, std.sys.Process } {
-    if !s.reading() || s.screen == .Review || s.screen == .Finishing || s.screen == .Undoing || s.screen == .Copies || s.screen == .Alike { return false }
+    if !s.reading() || s.screen == .Review || s.screen == .Finishing || s.screen == .Undoing || s.screen == .Copies || s.screen == .Alike || s.renaming { return false }
     let changed = false
     for i in 0..s.spots.len() {
         if s.spots[i].reach != .Reading { continue }
@@ -206,7 +207,7 @@ priv fn next_answer(p: Places, mut s: State, word: str) -> str {
 }
 
 pub fn save(p: Places, s: State) -> bool needs { std.sys.Fs } {
-    (try std.sys.write_text("${p.data}/decisions.tsv", encode(s))).is_ok()
+    (try std.sys.write_text("${p.data}/plans.tsv", encode_plans(s))).is_ok() && (try std.sys.write_text("${p.data}/decisions.tsv", encode(s))).is_ok()
 }
 
 pub fn save_settings(p: Places, s: State) -> bool needs { std.sys.Fs } {
@@ -494,8 +495,9 @@ const LANES: u64 = 3
 /// Copies to a temporary name, compares every byte, then renames. Never overwrites: an identical file already
 /// there counts as done, and a different one with the same name gets a number after it.
 /// Picking the final name happens under a lock, so two copies can't take the same one.
+/// A file that already is in that folder only gets its new name, without a copy.
 /// Only this background script touches the share, so a sleeping server can't freeze the window.
-const MOVE_SH: str = r#"s="$1"; d="$2"; n="$3"; st="$4"; lk="$5"; id="$6"; x=-X; [ "$(uname)" = Linux ] && x=-f
+const MOVE_SH: str = r#"s="$1"; d="$2"; n="$3"; st="$4"; lk="$5"; id="$6"; base="$7"; x=-X; [ "$(uname)" = Linux ] && x=-f
 say() { printf '%s\n' "$1" > "$st.tmp" && mv "$st.tmp" "$st"; }
 case "$n" in *.*) b="${n%.*}"; e=".${n##*.}";; *) b="$n"; e="";; esac
 same_there() {
@@ -507,12 +509,24 @@ same_there() {
   return 1
 }
 (
-if [ ! -d "$d" ] || [ ! -w "$d" ]; then say offline; exit; fi
+if [ ! -d "$base" ] || [ ! -w "$base" ]; then say offline; exit; fi
+mkdir -p "$d" 2>/dev/null; if [ ! -d "$d" ] || [ ! -w "$d" ]; then say failed; exit; fi
+lock() { i=0; until mkdir "$lk" 2>/dev/null; do i=$((i+1)); [ "$i" -gt 600 ] && { rm -f "$t"; say failed; exit; }; sleep 0.1; done; }
+if [ "$d" -ef "${s%/*}" ]; then
+  t=""; r=failed; lock; c="$d/$n"
+  if [ "${s##*/}" = "$n" ]; then r=named
+  elif [ "$c" -ef "$s" ]; then mv -f "$s" "$c" && r=named
+  else
+    k=1; while [ -e "$c" ]; do k=$((k+1)); c="$d/$b $k$e"; done
+    mv -n "$s" "$c" && [ ! -e "$s" ] && [ -f "$c" ] && r=named
+  fi
+  rmdir "$lk"; say "$r $c"; exit
+fi
 if same_there; then say "ok $c"; exit; fi
 t="$d/.bleedout-$id.partial"; r=failed
 if cp "$x" "$s" "$t" && cmp -s "$s" "$t"; then
   touch -r "$s" "$t"
-  i=0; until mkdir "$lk" 2>/dev/null; do i=$((i+1)); [ "$i" -gt 600 ] && { rm -f "$t"; say failed; exit; }; sleep 0.1; done
+  lock
   if same_there; then r=ok
   elif mv -n "$t" "$c" && [ ! -e "$t" ] && [ -f "$c" ]; then r=ok+; fi
   rmdir "$lk"
@@ -542,11 +556,14 @@ priv fn State.reads(s: State, p: Places, dir: str) -> bool {
     dir == "${p.home}/Downloads" || dir == "${p.home}/Desktop" || dir == "${p.home}/Pictures/Screenshots"
 }
 
-priv fn left_home(p: Places, mut s: State, m: Move, landed: str) {
+priv fn left_home(p: Places, mut s: State, m: Move, landed: str, named: bool) {
     // You kept this file, so don't ask about it again from its new folder.
-    if s.reads(p, m.dest) && !landed.is_empty() { s.parked.push("keep\t${m.item.size}\t*\t$landed\n") }
-    s.mover.moved += 1
-    s.mover.moved_bytes += m.item.size
+    if s.reads(p, m.dest) && !landed.is_empty() {
+        s.parked.push("keep\t${m.item.size}\t*\t$landed\n")
+        // And the rule for its type must not take it out of the folder you chose.
+        if !m.root.is_empty() { s.plans.insert(landed.clone(), Plan { to: parent_of(landed), root: parent_of(landed) }) }
+    }
+    if named { s.mover.named += 1; s.mover.named_bytes += m.item.size } else { s.mover.moved += 1; s.mover.moved_bytes += m.item.size }
     for it in mut s.items { if it.path == m.item.path { it.leaving = false; it.gone = true } }
     s.unsaved = true
 }
@@ -574,19 +591,23 @@ pub fn move_step(p: Places, mut s: State) -> bool needs { std.sys.Fs, std.sys.Pr
                 let ours = lane.landed.starts_with("+")
                 let landed = if lane.landed.is_empty() { "" } else { lane.landed[1..lane.landed.len()].clone() }
                 s.note_gone(lane.job.item, landed_at(said, lane.job.item.path), if ours { landed.clone() } else { "" })
-                left_home(p, mut s, lane.job, landed)
+                left_home(p, mut s, lane.job, landed, false)
             }
+        } else if said.starts_with("named ") {
+            let landed = said[6..said.len() - 1].clone()
+            if landed != lane.job.item.path { s.note_gone(lane.job.item, landed, "") }
+            left_home(p, mut s, lane.job, landed, true)
         } else if said.starts_with("ok") && unchanged(lane.job.item) {
             // The copy is proven good, so the original can go to the Trash.
             let _ = background(["-c", "$ASIDE_FN\n$TRASH_SH", "sh", lane.job.item.path.clone(), p.trash.clone(), lane.status.clone(), if lane.job.item.added { s.trash_home(lane.job.item.path) } else { "" }])
             still.push(Lane { job: lane.job.clone(), status: lane.status.clone(), trashing: true, landed: if said.len() > 4 { said[2..said.len() - 1].clone() } else { "" } })
         } else {
             stay(mut s, lane.job)
-            if said.starts_with("offline") && !s.mover.offline.contains(lane.job.dest) {
-                s.mover.offline.push(lane.job.dest.clone())
+            if said.starts_with("offline") && !s.mover.offline.contains(lane.job.base()) {
+                s.mover.offline.push(lane.job.base())
                 let waiting = std.mem.take(mut s.mover.waiting)
                 let rest: Vec<Move> = []
-                for m in waiting { if m.dest == lane.job.dest { stay(mut s, m) } else { rest.push(m.clone()) } }
+                for m in waiting { if m.base() == lane.job.base() { stay(mut s, m) } else { rest.push(m.clone()) } }
                 s.mover.waiting = move rest
             }
         }
@@ -601,7 +622,7 @@ pub fn move_step(p: Places, mut s: State) -> bool needs { std.sys.Fs, std.sys.Pr
         s.mover.seq += 1
         let id = "${s.mover.run}-${s.mover.seq}"
         let status = "${p.previews}/move-$id.status"
-        let _ = background(["-c", MOVE_SH.clone(), "sh", job.item.path.clone(), job.dest.clone(), job.item.name.clone(), status.clone(), "${p.previews}/move.lock", id])
+        let _ = background(["-c", MOVE_SH.clone(), "sh", job.item.path.clone(), job.dest.clone(), job.new_name(), status.clone(), "${p.previews}/move.lock", id, job.base()])
         s.mover.lanes.push(Lane { job, status })
     }
     changed
@@ -638,8 +659,17 @@ pub fn put_back(trash: str, log: Vec<Gone>) -> PutBack needs { std.sys.Fs, std.s
 }
 
 priv fn bring_home(g: Gone) -> bool needs { std.sys.Fs, std.sys.Process } {
-    if g.to.is_empty() || (std.sys.Fs.exists(g.from) ?? true) { return false }
+    if g.to.is_empty() { return false }
     let st = std.sys.Fs.stat(g.to) catch { std.sys.IoError { .. } => return false }
+    if std.sys.Fs.exists(g.from) ?? true {
+        // Only capitals changed, so on a Mac both names mean this one file.
+        let old = std.sys.Fs.stat(g.from) catch { std.sys.IoError { .. } => return false }
+        if old.inode != st.inode || parent_of(g.from) != parent_of(g.to) || std.text.lower(g.from) != std.text.lower(g.to) { return false }
+        let c = std.sys.command("/bin/mv")
+        c.args = [g.to.clone(), g.from.clone()]
+        let ran: Option<std.sys.Output> = try std.sys.Process.run(c)
+        return ran is .Some(_)
+    }
     if !(st.kind is .File) || st.len != g.size { return false }
     if !(try std.sys.Fs.make_dir_all(parent_of(g.from))).is_ok() { return false }
     let c = std.sys.command("/bin/mv")
@@ -676,7 +706,15 @@ pub fn take_undo(p: Places, mut s: State) -> bool needs { std.sys.Fs } {
     let stuck: Set<str> = Set.new()
     for g in left { let _ = stuck.insert(g.from.clone()) }
     for g in s.log {
-        if !stuck.contains(g.from) { s.parked.push("${if g.verdict == .Cut { "cut" } else { "keep" }}\t${g.size}\t${g.mtime}\t${g.from}\n") }
+        if stuck.contains(g.from) { continue }
+        // A file that only had a new name comes back as a fresh card, so you can name it again.
+        if g.verdict == .Keep && parent_of(g.to) == parent_of(g.from) { continue }
+        if !g.copy.is_empty() {
+            let dir = parent_of(g.copy)
+            let name = folder_name(g.copy)
+            s.plans.insert(g.from.clone(), Plan { to: dir.clone(), root: dir, name: if name == folder_name(g.from) { "" } else { name } })
+        }
+        s.parked.push("${if g.verdict == .Cut { "cut" } else { "keep" }}\t${g.size}\t${g.mtime}\t${g.from}\n")
     }
     let _ = save(p, s)
     let _ = save_rules_if_new(p, s)
@@ -784,6 +822,21 @@ pub fn pick_folder(mut s: State, slot: u64) needs { ui.desktop.Host } {
         let f = list[0].clone()
         if f.len() > 1 && f.ends_with("/") { f = f[0..f.len() - 1].clone() }
         s.set_dest(key, f)
+    }
+}
+
+/// Asks which folder one of the keys 1 to 5 stands for.
+pub fn pick_fav(mut s: State, slot: u64) needs { ui.desktop.Host } {
+    let now = s.fav(slot)
+    let got = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+        title: .Some("Choose a folder for key ${slot + 1}"), prompt: .Some("Use This Folder")
+        directory: if now.is_empty() { .None } else { .Some(now) }
+        can_choose_files: false, can_choose_directories: true
+    }) catch { _ => return }
+    if got is .Some(list) && !list.is_empty() {
+        let f = list[0].clone()
+        if f.len() > 1 && f.ends_with("/") { f = f[0..f.len() - 1].clone() }
+        if f.starts_with("/") && !f.contains("\n") { s.set_fav(slot, f) }
     }
 }
 

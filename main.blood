@@ -71,6 +71,7 @@ pub fn do_jobs(p: Places, mut s: State) needs { std.sys.Process, std.sys.Fs, ui.
         .PutBack => start_undo(p, mut s)
         .Pick { slot } => pick_folder(mut s, slot)
         .AddSpot => pick_spots(p, mut s)
+        .PickFav { slot } => pick_fav(mut s, slot)
     } }
 }
 

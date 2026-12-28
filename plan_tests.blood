@@ -1,0 +1,190 @@
+/// Choosing a folder or a new name for one file: keys, typing, saving, moving and undoing.
+namespace bleedout
+
+test "a number key keeps the card and sends it to that folder" {
+    let s = sample()
+    s.set_fav(0, "/keep/eBay photos")
+    let w = ui.Scene.open<Msg>(512, 1000.0, 760.0)
+    let sh = ui.FakeShell {}
+    frames(mut w, mut s, mut sh, 16, 64)
+    let ix = s.current() ?? 9
+    w.input_with(mut s, .Key { key: .Char { ch: '1' } }, draw, old_on)
+    assert s.items[ix].verdict == .Keep && s.target(s.items[ix]) == "/keep/eBay photos" && s.moves() == 1
+    // Undo forgets the folder too, and so does cutting it instead.
+    let c = ui.Cmds.new<Msg>()
+    on(mut s, .Undo, mut c)
+    on(mut s, .Keep, mut c)
+    assert s.moves() == 0
+    // A key without a folder asks for one, and decides nothing.
+    let left = s.left()
+    on(mut s, .SendTo { slot: 3 }, mut c)
+    assert s.left() == left && s.jobs.len() == 1 && s.jobs[0] == .PickFav { slot: 3 }
+}
+
+test "the folder you choose wins over the folder for the type" {
+    let s = sample()
+    for i in 0..s.items.len() { s.set_dest(type_key(s.items[i]), "/types") }
+    s.set_fav(1, "/keep/taxes")
+    let c = ui.Cmds.new<Msg>()
+    let ix = s.current() ?? 9
+    on(mut s, .SendTo { slot: 1 }, mut c)
+    assert s.target(s.items[ix]) == "/keep/taxes"
+    let next = s.current() ?? 9
+    on(mut s, .Keep, mut c)
+    assert s.target(s.items[next]) == "/types"
+}
+
+test "a whole folder keeps its name and its inner folders" {
+    let s = nested()
+    s.set_fav(0, "/keep")
+    let c = ui.Cmds.new<Msg>()
+    on(mut s, .SendTo { slot: 0 }, mut c)
+    assert s.target(s.items[1]) == "/keep/robot" && s.target(s.items[3]) == "/keep/robot/pics"
+    on(mut s, .Review, mut c)
+    on(mut s, .Finish, mut c)
+    for m in s.mover.waiting { assert m.base() == "/keep" }
+    assert s.mover.waiting.len() == 4
+}
+
+test "typed names become safe file names" {
+    assert clean_name("Blue drill", "IMG_4821.JPG") == "Blue drill.JPG"
+    assert clean_name("  a/b:c\n", "x.pdf") == "a-b-c.pdf"
+    assert clean_name("...hidden", "x.pdf") == "hidden.pdf"
+    assert clean_name("x", "x.pdf") == "" && clean_name("  ", "x.pdf") == "" && clean_name("../..", "x.pdf") == "-...pdf"
+    assert clean_name("v1.2", "README") == "v1.2" && stem_of("a.b.stl") == "a.b" && stem_of("README") == "README"
+    let long: str = ""
+    for _ in 0..150u64 { long.push("é") }
+    assert clean_name(long, "x.pdf").len() == 204
+}
+
+test "typing a new name never triggers the card keys" {
+    let s = sample()
+    s.set_fav(0, "/keep")
+    let w = ui.Scene.open<Msg>(512, 1000.0, 760.0)
+    let sh = ui.FakeShell {}
+    frames(mut w, mut s, mut sh, 16, 64)
+    let ix = s.current() ?? 9
+    let left = s.left()
+    w.input_with(mut s, .Key { key: .Char { ch: 'r' } }, draw, old_on)
+    frames(mut w, mut s, mut sh, 80, 160)
+    assert s.renaming && s.draft.value == stem_of(s.items[ix].name)
+    w.input_with(mut s, .Commit { text: "r1 red" }, draw, old_on)
+    frames(mut w, mut s, mut sh, 176, 240)
+    assert s.draft.value == "r1 red" && s.left() == left
+    // The arrow keys move the caret. They must not cut the file.
+    w.input_with(mut s, .Key { key: .Left }, draw, old_on)
+    assert s.left() == left && s.renaming
+    w.input_with(mut s, .Key { key: .Enter }, draw, old_on)
+    assert !s.renaming && s.items[ix].verdict == .Keep && s.name_after(s.items[ix]).starts_with("r1 red.") && s.moves() == 1
+    // Escape changes nothing.
+    let c = ui.Cmds.new<Msg>()
+    on(mut s, .Rename, mut c)
+    s.draft.set("never")
+    on(mut s, .RenameCancel, mut c)
+    assert !s.renaming && s.moves() == 1
+    on(mut s, .Keep, mut c)
+    assert s.moves() == 1
+}
+
+test "choices for single files are saved, and forgotten when the file changes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
+        let raw = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = std.sys.Fs.resolve(raw)?
+        let p = home_with(home, ["Downloads", "Keep"])?
+        std.sys.write_text("$home/Downloads/a.jpg", "photo")?
+        let s = load(p)
+        s.set_fav(4, "$home/Keep")
+        let c = ui.Cmds.new<Msg>()
+        on(mut s, .Rename, mut c)
+        s.draft.set("Drill")
+        on(mut s, .SendTo { slot: 4 }, mut c)
+        assert save(p, s) && save_settings(p, s)
+        let again = load(p)
+        assert again.fav(4) == "$home/Keep" && again.fav(0) == ""
+        assert again.target(again.items[0]) == "$home/Keep" && again.name_after(again.items[0]) == "Drill.jpg"
+        std.sys.write_text("$home/Downloads/a.jpg", "another photo")?
+        let changed = load(p)
+        assert changed.items[0].verdict == .Undecided && changed.target(changed.items[0]).is_empty()
+        assert save(p, changed) && std.sys.Fs.read_text("$home/plans.tsv")?.is_empty()
+    }
+}
+
+test "moving, renaming and undoing for real, without overwriting anything" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
+        let raw = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = std.sys.Fs.resolve(raw)?
+        let p = home_with(home, ["Downloads", "cache", "Bin", "Keep", "Types"])?
+        p.trash = talking_trash(home)?
+        for x in [("Downloads/a.jpg", "a"), ("Downloads/b.pdf", "bb"), ("Downloads/c.stl", "ccc"), ("Downloads/d.txt", "dddd"), ("Downloads/e.txt", "eeeee"), ("Downloads/taken.pdf", "someone else"), ("Keep/a.jpg", "other a")] { std.sys.write_text("$home/${x.0}", x.1)? }
+        let s = load(p)
+        s.set_dest("stl", "$home/Types")
+        for i in 0..s.items.len() {
+            let it = s.items[i].clone()
+            s.items[i].verdict = if it.name == "taken.pdf" { .Undecided } else { .Keep }
+            let plan = if it.name == "a.jpg" { Plan { to: "$home/Keep", root: "$home/Keep" } }
+                else if it.name == "b.pdf" { Plan { name: "taken.pdf" } }
+                else if it.name == "c.stl" { Plan { name: "gear.stl" } }
+                else if it.name == "d.txt" { Plan { to: "$home/Keep/deep/er", root: "$home/Keep", name: "note.txt" } }
+                else { continue }
+            s.plans.insert(it.path.clone(), plan)
+        }
+        assert s.moves() == 4
+        finish_all(p, mut s)
+        assert std.sys.Fs.read_text("$home/Keep/a.jpg")? == "other a" && std.sys.Fs.read_text("$home/Keep/a 2.jpg")? == "a"
+        // The name was taken, so it got a number. A rename makes no copy, so nothing went to the Trash for it.
+        assert std.sys.Fs.read_text("$home/Downloads/taken.pdf")? == "someone else" && std.sys.Fs.read_text("$home/Downloads/taken 2.pdf")? == "bb"
+        assert !std.sys.Fs.exists("$home/Downloads/b.pdf")? && !std.sys.Fs.exists("$home/Bin/b.pdf")?
+        assert std.sys.Fs.read_text("$home/Types/gear.stl")? == "ccc" && std.sys.Fs.read_text("$home/Keep/deep/er/note.txt")? == "dddd"
+        assert s.mover.moved == 3 && s.mover.named == 1 && s.mover.stuck.is_empty() && s.log.len() == 4
+        let r = put_back(p.trash, s.log)
+        assert r.back == 4 && r.left.is_empty()
+        for x in [("a.jpg", "a"), ("b.pdf", "bb"), ("c.stl", "ccc"), ("d.txt", "dddd"), ("e.txt", "eeeee"), ("taken.pdf", "someone else")] { assert std.sys.Fs.read_text("$home/Downloads/${x.0}")? == x.1 }
+        assert !std.sys.Fs.exists("$home/Keep/a 2.jpg")? && std.sys.Fs.read_text("$home/Keep/a.jpg")? == "other a" && !std.sys.Fs.exists("$home/Types/gear.stl")?
+    }
+}
+
+test "a folder that is another name for the file's own folder never loses the file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
+        let raw = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = std.sys.Fs.resolve(raw)?
+        let p = home_with(home, ["Downloads", "cache", "Bin"])?
+        p.trash = talking_trash(home)?
+        std.sys.write_text("$home/Downloads/a.stl", "only one")?
+        std.sys.Fs.symlink("$home/Downloads", "$home/Alias")?
+        let s = load(p)
+        s.set_dest("stl", "$home/Alias")
+        s.items[0].verdict = .Keep
+        finish_all(p, mut s)
+        assert std.sys.Fs.read_text("$home/Downloads/a.stl")? == "only one" && !std.sys.Fs.exists("$home/Bin/a.stl")?
+    }
+}
+
+test "a kept file is not pulled out of the folder you chose for it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
+        let raw = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = std.sys.Fs.resolve(raw)?
+        let p = home_with(home, ["Downloads", "cache", "Bin", "Work", "Types"])?
+        p.trash = talking_trash(home)?
+        std.sys.write_text("$home/Downloads/a.stl", "model")?
+        let s = load(p)
+        s.set_dest("stl", "$home/Types")
+        s.set_fav(0, "$home/Work")
+        add_folder(p, mut s, "$home/Work")
+        read_all(p, mut s)
+        let c = ui.Cmds.new<Msg>()
+        on(mut s, .SendTo { slot: 0 }, mut c)
+        finish_all(p, mut s)
+        assert std.sys.Fs.exists("$home/Work/a.stl")? && save(p, s) && save_settings(p, s) && save_rules(p, s)
+        let again = load(p)
+        read_all(p, mut again)
+        assert again.count(.Keep) == 1 && again.moves() == 0
+    }
+}

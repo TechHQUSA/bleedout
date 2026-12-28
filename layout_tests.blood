@@ -33,7 +33,7 @@ priv fn screens() -> Vec<State> {
     let empty = State {}
     empty.problem = "Bleedout can't read Downloads. Allow it in System Settings > Privacy & Security > Files and Folders, then open Bleedout again."
     out.push(move empty)
-    for m in [Msg.Review, Msg.Folders, Msg.Copies] { let s = crowded(); on(mut s, m, mut c); out.push(move s) }
+    for m in [Msg.Review, Msg.Folders, Msg.Copies] { let s = crowded(); on(mut s, m.clone(), mut c); out.push(move s) }
     let half = crowded()
     on(mut half, .Copies, mut c)
     on(mut half, .MarkCopy { group: 0, ix: half.copies[0].extra[0] }, mut c)
@@ -71,7 +71,7 @@ priv fn screens() -> Vec<State> {
     wide.mover.moved = 1128
     wide.mover.waiting = [Move { item: wide.items[0].clone(), dest: "/x" }]
     out.push(wide.clone())
-    for m in [Msg.Review, Msg.Folders, Msg.Copies] { let s = wide.clone(); on(mut s, m, mut c); out.push(move s) }
+    for m in [Msg.Review, Msg.Folders, Msg.Copies] { let s = wide.clone(); on(mut s, m.clone(), mut c); out.push(move s) }
     let noted = wide.clone()
     on(mut noted, .Folders, mut c)
     noted.note = "a folder name that is forty letters lon… is already on the list."
@@ -108,6 +108,20 @@ priv fn screens() -> Vec<State> {
     for _ in 0..3u64 { on(mut pack, .Later, mut c) }
     pack.flying = .None
     out.push(move pack)
+    // Folder keys, with long names, and a card that is getting a new name.
+    let keyed = crowded()
+    for k in 0..FAVS { keyed.set_fav(k, "/Volumes/3D/A rather long folder name for key ${k + 1}") }
+    keyed.mover.total = 1231
+    keyed.mover.waiting = [Move { item: keyed.items[0].clone(), dest: "/x" }]
+    out.push(keyed.clone())
+    on(mut keyed, .Rename, mut c)
+    out.push(keyed.clone())
+    on(mut keyed, .SendTo { slot: 1 }, mut c)
+    keyed.flying = .None
+    on(mut keyed, .Review, mut c)
+    out.push(keyed.clone())
+    on(mut keyed, .Folders, mut c)
+    out.push(move keyed)
     // Undo: under way, done, partly done, and the row in Settings.
     let gone: Vec<Gone> = []
     for it in crowded().items { gone.push(Gone { verdict: .Cut, size: it.size, mtime: 1, from: it.path.clone(), to: "/t" }) }

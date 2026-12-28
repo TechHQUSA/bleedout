@@ -74,8 +74,8 @@ priv fn moves_note(s: State, card: u64) -> str {
     let to: str = ""
     let many = false
     for i in s.files_of(card) {
-        let d = s.dest(type_key(s.items[i]))
-        if d.is_empty() || s.items[i].path.starts_with("$d/") { continue }
+        let d = s.target(s.items[i])
+        if d.is_empty() { continue }
         n += 1
         if to.is_empty() { to = d } else if to != d { many = true }
     }
@@ -140,17 +140,29 @@ priv fn card(s: State, ix: u64, live: bool, w: f32, h: f32, mut v: ui.View<Msg>)
 priv fn file_card(s: State, ix: u64, live: bool, w: f32, h: f32, shell: ui.StyleId, matte: ui.StyleId, mut v: ui.View<Msg>) {
     let it = s.items[ix]
     let slot = ui.Box { h: .Fill, align: .Center, justify: .Center }
-    let dest = s.dest(type_key(it))
+    let dest = s.target(it)
+    let naming = live && s.renaming
     v.col("slot$ix", slot) { mut v =>
         v.col("card", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: shell }) { mut v =>
             v.stack("face", ui.Box { h: .Fill, style: matte }) { mut v =>
                 v.col("mid", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                    face_of(s, s.pics, ix, w - 32.0, h - if s.items[ix].twin == 0 { 108.0 } else { 130.0 }, 128.0, mut v)
+                    face_of(s, s.pics, ix, w - 32.0, h - if naming { 146.0 } else if s.copy_note(ix).is_empty() { 112.0 } else { 134.0 }, 128.0, mut v)
                 }
                 if live { stamps(s, if dest.is_empty() { "Keep" } else { "Move to ${shorten(folder_name(dest), 24)}" }, "Cut", mut v) }
             }
             v.col("facts", ui.Box { gap: 4.0, pad: ui.Insets.xy(18.0, 14.0) }) { mut v =>
-                v.text("name", shorten(it.name, (w / 9.0).to_u64()), v.style(type_style(15.0, ui.FACE_SEMIBOLD, TEXT)))
+                v.row("title", ui.Box { h: .Fixed { pt: if naming { 34.0 } else { 26.0 } }, align: .Center, gap: 10.0 }) { mut v =>
+                    if naming {
+                        let st = ui.Style { bg: .Some(rgb(MATTE)), border_w: 1.0, border: .Some(rgb(BONE)), radius: 7.0, pad: ui.Insets.xy(9.0, 5.0), ..type_style(15.0, ui.FACE_SEMIBOLD, TEXT) }
+                        v.text_field("new", "New name", s.draft, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: v.style(st) }, |move c| Msg.Edit(move c))
+                        v.text("ext", it.name[stem_of(it.name).len()..it.name.len()].clone(), v.style(type_style(15.0, ui.FACE_SEMIBOLD, SOFT)))
+                        v.button_styled("no", "Cancel", v.style(small_button(LINE, LINE_HI)), .RenameCancel)
+                        v.button_styled("yes", "Keep with this name", v.style(small_button(BONE, BONE_HI)), .RenameDone)
+                    } else {
+                        v.row("words", ui.Box {}) { mut v => v.text("name", shorten(it.name, ((w - 110.0) / 9.0).to_u64()), v.style(type_style(15.0, ui.FACE_SEMIBOLD, TEXT))) }
+                        if live { v.button_styled("rename", "Rename  R", v.style(small_button(LINE, LINE_HI)), .Rename) }
+                    }
+                }
                 let place = place_name(it)
                 v.text("meta", if dest.is_empty() { "${human(it.size)}   $place   ${day(it.mtime)}" } else { "${human(it.size)}   $place   ${day(it.mtime)}   Keep moves it to ${folder_name(dest)}" }, v.style(type_style(13.0, ui.FACE_REGULAR, SOFT)))
                 let note = s.copy_note(ix)
@@ -183,7 +195,7 @@ priv fn message(mut v: ui.View<Msg>, title: str, body: str) {
 /// Short progress for the main screen, or "" when there is nothing to say.
 priv fn move_label(s: State) -> str {
     let m = s.mover
-    if m.running() { "Moving ${m.moved + m.stuck.len()} of ${m.total}" }
+    if m.running() { "Moving ${m.done()} of ${m.total}" }
     else if !m.stuck.is_empty() { "${files(m.stuck.len())} not moved" } else { "" }
 }
 
@@ -215,7 +227,7 @@ priv fn draw_swipe(s: State, mut v: ui.View<Msg>) {
         }
     }
     let w = std.num.max<f32>(300.0, std.num.min<f32>(vw - 120.0, 820.0))
-    let h = std.num.max<f32>(260.0, vh - TITLE_STRIP - 158.0)
+    let h = std.num.max<f32>(if s.has_favs() { 220.0 } else { 260.0 }, vh - TITLE_STRIP - if s.has_favs() { 198.0 } else { 158.0 })
     v.stack("stage", ui.Box { h: .Fill }) { mut v =>
         if s.current() is .Some(ix) {
             if s.ahead(1) is .Some(next) { card(s, next, false, w, h, mut v) }
@@ -240,6 +252,12 @@ priv fn draw_swipe(s: State, mut v: ui.View<Msg>) {
         }
         if s.flying is .Some(out) { if out < s.items.len() { card(s, out, false, w, h, mut v) } }
     }
+    if s.has_favs() {
+        v.row("favs", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+            v.text("say", "Keep in", v.style(type_style(13.0, ui.FACE_REGULAR, SOFT)))
+            for k in 0..FAVS { if !s.fav(k).is_empty() { v.button_styled("fav$k", "${k + 1}  ${shorten(folder_name(s.fav(k)), 18)}", v.style(small_button(LINE, LINE_HI)), .SendTo { slot: k }) } }
+        }
+    }
     // Equal sides, so the main buttons stay centered when the progress button appears.
     v.row("bottom", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(22.0, 18.0) }) { mut v =>
         v.row("status", ui.Box { align: .Center }) { mut v =>
@@ -258,6 +276,17 @@ priv fn draw_swipe(s: State, mut v: ui.View<Msg>) {
             v.button_styled("sort", match s.order { .Biggest => "Biggest first", .Oldest => "Oldest first", .Newest => "Newest first" }, v.style(button_style(LINE, LINE_HI)), .Sort)
         }
     }
+    if s.renaming {
+        v.key(.Enter, ui.Mods {}, .RenameDone)
+        v.key(.Escape, ui.Mods {}, .RenameCancel)
+        return
+    }
+    v.key(.Char { ch: '1' }, ui.Mods {}, .SendTo { slot: 0 })
+    v.key(.Char { ch: '2' }, ui.Mods {}, .SendTo { slot: 1 })
+    v.key(.Char { ch: '3' }, ui.Mods {}, .SendTo { slot: 2 })
+    v.key(.Char { ch: '4' }, ui.Mods {}, .SendTo { slot: 3 })
+    v.key(.Char { ch: '5' }, ui.Mods {}, .SendTo { slot: 4 })
+    v.key(.Char { ch: 'r' }, ui.Mods {}, .Rename)
     v.key(.Left, ui.Mods {}, .Cut)
     v.key(.Right, ui.Mods {}, .Keep)
     v.key(.Up, ui.Mods {}, .Later)
@@ -281,18 +310,18 @@ priv fn tile(s: State, ix: u64, mut v: ui.View<Msg>) {
         v.col("face", ui.Box { h: .Fixed { pt: 104.0 }, align: .Center, justify: .Center }) { mut v =>
             face_of(s, s.thumbs, ix, TILE - 20.0, 104.0, 64.0, mut v)
         }
-        v.text("name", shorten(it.name, 21), v.style(type_style(12.0, ui.FACE_MEDIUM, TEXT)))
+        v.text("name", shorten(s.name_after(it), 21), v.style(type_style(12.0, ui.FACE_MEDIUM, TEXT)))
         v.text("size", if it.added { "${human(it.size)}, ${shorten(folder_name(parent_of(it.path)), 11)}" } else { human(it.size) }, v.style(type_style(12.0, ui.FACE_REGULAR, SOFT)))
-        let dest = s.dest(type_key(it))
-        let fate = if cut { "To Trash" } else if s.will_move(ix) { "To ${shorten(folder_name(dest), 16)}" } else { "Stays put" }
+        let dest = s.target(it)
+        let fate = if cut { "To Trash" } else if s.will_move(ix) && dest == parent_of(it.path) { "New name" } else if s.will_move(ix) { "To ${shorten(folder_name(dest), 16)}" } else { "Stays put" }
         v.text("state", fate, v.style(type_style(12.0, ui.FACE_MEDIUM, if cut { RED_TEXT } else { BONE })))
     }
 }
 
 priv fn finish_label(cuts: u64, moves: u64, bytes: u64) -> str {
     if moves == 0 { return "Move ${files(cuts)} to Trash, ${human(bytes)}" }
-    if cuts == 0 { return "Move ${files(moves)} to ${if moves == 1 { "its folder" } else { "their folders" }}" }
-    "Trash $cuts and move $moves"
+    if cuts == 0 { return "File ${files(moves)}" }
+    "Trash $cuts and file $moves"
 }
 
 priv fn draw_review(s: State, mut v: ui.View<Msg>) {
@@ -522,7 +551,7 @@ priv fn spot_word(sp: Spot, mut v: ui.View<Msg>) {
 }
 
 /// A fixed width, so nothing moves when the tick appears.
-priv fn deep_button(on: bool, msg: Msg, mut v: ui.View<Msg>) {
+priv fn deep_button(on: bool, move msg: Msg, mut v: ui.View<Msg>) {
     v.row("deep", ui.Box { w: .Fixed { pt: 128.0 }, justify: .End }) { mut v =>
         v.button_styled("b", if on { "✓ Subfolders" } else { "Subfolders" }, v.style(if on { button_style(BONE, BONE_HI) } else { button_style(LINE, LINE_HI) }), msg)
     }
@@ -539,6 +568,19 @@ priv fn draw_folders(s: State, mut v: ui.View<Msg>) {
     let wide = ((v.width() - 460.0) / 7.5).to_u64()
     v.scroll("types", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(22.0, 8.0) }) { mut v =>
         draw_spots(s, ((v.width() - 620.0) / 8.0).to_u64(), mut v)
+        section(mut v, "keys", "Folder keys", "Press 1 to 5 on a card to keep it and move it to that folder. This wins over the folder for its type.")
+        let row_st = v.style(ui.Style { bg: .Some(rgb(CARD)), radius: 10.0, pad: ui.Insets.xy(16.0, 8.0) })
+        for k in 0..FAVS {
+            let f = s.fav(k)
+            v.row("key$k", ui.Box { h: .Fixed { pt: 52.0 }, align: .Center, gap: 12.0, style: row_st }) { mut v =>
+                v.row("n", ui.Box { w: .Fixed { pt: 24.0 } }) { mut v => v.text("k", "${k + 1}", v.style(type_style(16.0, ui.FACE_BOLD, if f.is_empty() { SOFT } else { BONE }))) }
+                v.row("where", ui.Box { align: .Center }) { mut v =>
+                    v.text("d", if f.is_empty() { "No folder yet" } else { shorten(f, wide) }, v.style(type_style(13.0, ui.FACE_REGULAR, if f.is_empty() { SOFT } else { TEXT })))
+                }
+                if !f.is_empty() { v.button_styled("clear", "Remove", v.style(button_style(LINE, LINE_HI)), .DropFav { slot: k }) }
+                v.button_styled("pick", if f.is_empty() { "Choose folder" } else { "Change" }, v.style(button_style(LINE, LINE_HI)), .PickFav { slot: k })
+            }
+        }
         section(mut v, "kept", "Where kept files go", "Files you keep move to the folder for their type when you finish.")
         for i in 0..s.types.len() {
             let t = s.types[i]
@@ -624,14 +666,15 @@ priv fn draw_done(s: State, mut v: ui.View<Msg>) {
         }
         let m = s.mover
         let where = if m.moved == 1 { "its folder" } else { "their folders" }
-        let title = if s.trashed == 0 && s.aside > m.aside { "${files(s.aside - m.aside)} moved to Bleedout Trash" } else if s.trashed > 0 { "${files(s.trashed)} moved to the Trash" }
+        let title = if s.trashed == 0 && s.aside == 0 && m.moved == 0 && m.named > 0 && !m.running() { "${files(m.named)} renamed" }
+            else if s.trashed == 0 && s.aside > m.aside { "${files(s.aside - m.aside)} moved to Bleedout Trash" } else if s.trashed > 0 { "${files(s.trashed)} moved to the Trash" }
             else if m.running() { "Moving your files" }
             else if m.moved > 0 { "${files(m.moved)} moved to $where" } else { "Nothing was moved" }
         let freed = s.trashed_bytes + m.moved_bytes - m.aside_bytes
         message(mut v, title, if freed > 0 { "Empty the Trash to get ${human(freed)} back." } else if m.running() { "The originals stay here until each copy is checked." } else if s.aside > 0 { "Nothing was deleted." } else { "Nothing left this Mac." })
         if m.running() {
-            let done = m.moved + m.stuck.len()
-            let part = if m.total_bytes == 0 { 0.0f32 } else { ui.clamp01(m.moved_bytes.to_f32() / m.total_bytes.to_f32()) }
+            let done = m.done()
+            let part = if m.total_bytes == 0 { 0.0f32 } else { ui.clamp01((m.moved_bytes + m.named_bytes).to_f32() / m.total_bytes.to_f32()) }
             v.row("track", ui.Box { w: .Fixed { pt: 360.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(rgb(LINE)), radius: 3.0 }) }) { mut v =>
                 if part > 0.02 { v.row("fill", ui.Box { w: .Fixed { pt: 360.0 * part }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(rgb(BONE)), radius: 3.0 }) }) { mut v => } }
             }
@@ -639,6 +682,7 @@ priv fn draw_done(s: State, mut v: ui.View<Msg>) {
         } else if m.moved > 0 && s.trashed > 0 {
             v.text("moved", "${files(m.moved)} moved to $where.", small)
         }
+        if m.named > 0 && (m.moved > 0 || s.trashed > 0 || s.aside > 0) { v.text("named", "${files(m.named)} got a new name.", small) }
         if s.aside > 0 {
             v.text("aside", "${files(s.aside)} went to a folder named Bleedout Trash in ${names_of(folder_names(s.aside_in))}, because that drive has no Trash. Delete that folder to free ${human(s.aside_bytes)}.", small)
         }
