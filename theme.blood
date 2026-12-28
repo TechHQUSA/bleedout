@@ -1,6 +1,6 @@
 /// The Blood look, shared by every app we write in Blood. Copy this file into a new app and change the namespace.
 /// Dried-blood blacks for surfaces, bone for text and safe actions, fresh red only for things that destroy.
-namespace cull
+namespace bleedout
 
 pub const BG: u32 = 0x120608
 pub const MATTE: u32 = 0x180a0d

@@ -1,5 +1,5 @@
 /// Everything that touches the disk: finding files, saving decisions, previews and the Trash.
-namespace cull
+namespace bleedout
 
 pub struct Places {
     pub home: str
@@ -15,17 +15,28 @@ pub struct Places {
 
 const DEFAULT_RULES: str = "stl\t/Volumes/3D/3D Prints\n3mf\t/Volumes/3D/3D Prints\n"
 
-/// `CULL_HOME` points the app at a test folder instead of the real home.
+/// `BLEEDOUT_HOME` points the app at a test folder instead of the real home.
 pub fn places() -> Places needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    let home = std.sys.Env.var("CULL_HOME") ?? (std.sys.Env.var("HOME") ?? "/")
-    let data = "$home/Library/Application Support/Cull"
-    let previews = "$home/Library/Caches/Cull/previews"
+    let home = std.sys.Env.var("BLEEDOUT_HOME") ?? (std.sys.Env.var("HOME") ?? "/")
+    let data = "$home/Library/Application Support/Bleedout"
+    let previews = "$home/Library/Caches/Bleedout/previews"
+    bring_old_data("$home/Library/Application Support/Cull", data)?
     std.sys.Fs.make_dir_all(data)?
     clear_previews(previews)
     std.sys.Fs.make_dir_all(previews)?
     let exe: str = ""
     if std.os.argv0_bytes() is .Some(b) { exe = b.to_str() ?? "" }
-    Places { home, data, previews, exe, real: std.sys.Env.var("CULL_HOME") is .None }
+    Places { home, data, previews, exe, real: std.sys.Env.var("BLEEDOUT_HOME") is .None }
+}
+
+/// The app was called Cull before. On the first start under the new name, its choices and settings are copied over.
+/// The old files stay as they are.
+pub fn bring_old_data(old: str, data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (std.sys.Fs.exists(data) ?? true) || !(std.sys.Fs.exists(old) ?? false) { return }
+    std.sys.Fs.make_dir_all(data)?
+    for name in ["decisions.tsv", "settings.tsv", "folders.tsv"] {
+        if std.sys.Fs.exists("$old/$name") ?? false { std.sys.Fs.write("$data/$name", std.sys.Fs.read("$old/$name")?)? }
+    }
 }
 
 pub fn clear_previews(dir: str) needs { std.sys.Fs } {
@@ -55,10 +66,10 @@ pub fn load(p: Places) -> State needs { std.sys.Fs } {
     let read: Vec<str> = ["${p.home}/Downloads"]
     let read_shots: Vec<str> = ["${p.home}/Desktop"]
     scan_dir(mut s.items, "${p.home}/Downloads", false) catch {
-        std.sys.IoError { .. } => { read = []; s.problem = "Cull can't read Downloads. Allow it in System Settings > Privacy & Security > Files and Folders, then open Cull again." }
+        std.sys.IoError { .. } => { read = []; s.problem = "Bleedout can't read Downloads. Allow it in System Settings > Privacy & Security > Files and Folders, then open Bleedout again." }
     }
     scan_dir(mut s.items, "${p.home}/Desktop", true) catch {
-        std.sys.IoError { .. } => { read_shots = []; if s.problem.is_empty() { s.problem = "Cull can't read the Desktop. Allow it in System Settings > Privacy & Security > Files and Folders, then open Cull again." } }
+        std.sys.IoError { .. } => { read_shots = []; if s.problem.is_empty() { s.problem = "Bleedout can't read the Desktop. Allow it in System Settings > Privacy & Security > Files and Folders, then open Bleedout again." } }
     }
     let extra = "${p.home}/Pictures/Screenshots"
     if std.sys.Fs.exists(extra) ?? false { if (try scan_dir(mut s.items, extra, true)).is_ok() { read_shots.push(extra) } }
@@ -87,13 +98,13 @@ priv fn is_package(name: str) -> bool {
 
 /// Folders inside the chosen one that are never opened.
 priv fn off_limits(dir: str, name: str, home: str) -> bool {
-    if name.starts_with(".") || name == "node_modules" || name == "Cull Trash" || name == "__pycache__" || name == "venv" || is_package(name) { return true }
+    if name.starts_with(".") || name == "node_modules" || name == "Bleedout Trash" || name == "Cull Trash" || name == "__pycache__" || name == "venv" || is_package(name) { return true }
     let path = std.path.join(dir, name)
     path == "$home/Library" || (dir == "/" && name != "Users" && name != "home")
 }
 
 /// True for an encrypted vault or a backup store. Every file in it is a piece of something else, so losing one can
-/// damage the whole. Cull shows nothing from these, even when you pick one yourself.
+/// damage the whole. Bleedout shows nothing from these, even when you pick one yourself.
 priv fn is_sealed(found: Vec<std.sys.DirEntry>) -> bool {
     let parts: Set<str> = Set.new()
     for e in found { let _ = parts.insert(e.name.clone()) }
@@ -118,7 +129,7 @@ priv fn is_project(found: Vec<std.sys.DirEntry>) -> bool {
     n >= 3
 }
 
-/// Reads one folder for `Cull --scan`. The first line says how it went: "partly" means some of it couldn't be read,
+/// Reads one folder for `Bleedout --scan`. The first line says how it went: "partly" means some of it couldn't be read,
 /// or there was too much. `deep` opens the folders inside, but never links, apps, libraries or code projects.
 pub fn scan_answer(dir: str, deep: bool, home: str) -> str needs { std.sys.Fs } {
     if !(std.sys.Fs.exists(dir) ?? true) { return "missing\n" }
@@ -156,7 +167,7 @@ pub fn scan_answer(dir: str, deep: bool, home: str) -> str needs { std.sys.Fs } 
     "${if whole { "ready" } else { "partly" }}\n$lines"
 }
 
-/// `Cull --scan DIR OUT [deep]`. Returns `.None` when these arguments are not for the reader.
+/// `Bleedout --scan DIR OUT [deep]`. Returns `.None` when these arguments are not for the reader.
 pub fn scan_cli() -> Option<u8> needs { std.sys.Env, std.sys.Fs } {
     let a = std.os.args()
     if a.len() < 3 || a.len() > 4 || a[0] != "--scan" { return .None }
@@ -211,7 +222,7 @@ const PREVIEW_SH: str = "f=\"$$1\"; o=\"$$2\"; ( d=$$(mktemp -d \"$$o.XXXXXX\") 
 
 const RENDER_SH: str = r#"f="$1"; o="$2"; x="$3"; ( if /usr/bin/perl -e 'alarm 60; exec @ARGV' "$x" --render "$f" "$o.part"; then mv "$o.part" "$o"; else rm -f "$o.part"; : > "$o.none"; fi ) </dev/null >/dev/null 2>&1 &"#
 
-/// Starts a preview in the background: Cull's own renderer for models, Quick Look for the rest. The result appears at `preview_path`.
+/// Starts a preview in the background: Bleedout's own renderer for models, Quick Look for the rest. The result appears at `preview_path`.
 pub fn start_preview(p: Places, it: Item) needs { std.sys.Process } {
     let c = std.sys.command("/bin/sh")
     c.args = if is_model(it.name) {
@@ -301,7 +312,7 @@ pub fn group_copies(paths: Vec<str>) -> str needs { std.sys.Fs } {
     out
 }
 
-/// `Cull --copies LIST OUT`. Returns `.None` when these arguments are not for the scanner.
+/// `Bleedout --copies LIST OUT`. Returns `.None` when these arguments are not for the scanner.
 pub fn copies_cli() -> Option<u8> needs { std.sys.Env, std.sys.Fs } {
     let a = std.os.args()
     if a.len() != 3 || a[0] != "--copies" { return .None }
@@ -321,10 +332,10 @@ priv fn to_trash_now(p: Places, s: State, batch: Vec<u64>) needs { std.sys.Proce
     let _: Option<std.sys.Output> = try std.sys.Process.run(c)
 }
 
-/// Network folders have no Trash, and macOS refuses to trash files there. Cull never deletes, so it moves them to a
-/// folder named "Cull Trash" inside the folder you added, keeping the subfolder they came from. `aside FILE FOLDER` never overwrites.
+/// Network folders have no Trash, and macOS refuses to trash files there. Bleedout never deletes, so it moves them to a
+/// folder named "Bleedout Trash" inside the folder you added, keeping the subfolder they came from. `aside FILE FOLDER` never overwrites.
 const ASIDE_FN: str = r#"aside() {
-  r="${1#"$2"/}"; n="${1##*/}"; a="$2/Cull Trash"
+  r="${1#"$2"/}"; n="${1##*/}"; a="$2/Bleedout Trash"
   case "$r" in */*) a="$a/${r%/*}";; esac
   mkdir -p "$a" || return
   case "$n" in *.*) b="${n%.*}"; e=".${n##*.}";; *) b="$n"; e="";; esac
@@ -334,7 +345,7 @@ const ASIDE_FN: str = r#"aside() {
 
 const ASIDE_ALL: str = r#"while [ $# -gt 1 ]; do aside "$1" "$2"; shift 2; done"#
 
-/// The folder that gets the "Cull Trash" for this file.
+/// The folder that gets the "Bleedout Trash" for this file.
 priv fn State.trash_home(s: State, path: str) -> str {
     let h = s.home_of(path)
     if h.is_empty() { parent_of(path) } else { h }
@@ -406,7 +417,7 @@ same_there() {
 (
 if [ ! -d "$d" ] || [ ! -w "$d" ]; then say offline; exit; fi
 if same_there; then say "ok $c"; exit; fi
-t="$d/.cull-$id.partial"; r=failed
+t="$d/.bleedout-$id.partial"; r=failed
 if cp "$x" "$s" "$t" && cmp -s "$s" "$t"; then
   touch -r "$s" "$t"
   i=0; until mkdir "$lk" 2>/dev/null; do i=$((i+1)); [ "$i" -gt 600 ] && { rm -f "$t"; say failed; exit; }; sleep 0.1; done
@@ -431,7 +442,7 @@ priv fn stay(mut s: State, m: Move) {
     for it in mut s.items { if it.path == m.item.path { it.leaving = false } }
 }
 
-/// True for a folder whose files Cull will read again next time.
+/// True for a folder whose files Bleedout will read again next time.
 priv fn State.reads(s: State, p: Places, dir: str) -> bool {
     if !s.home_of("$dir/x").is_empty() { return true }
     dir == "${p.home}/Downloads" || dir == "${p.home}/Desktop" || dir == "${p.home}/Pictures/Screenshots"
@@ -546,13 +557,13 @@ pub fn pick_folder(mut s: State, slot: u64) needs { ui.desktop.Host } {
     }
 }
 
-/// Adds one folder, unless Cull reads it already. Links are followed first, so one folder can't be added twice.
+/// Adds one folder, unless Bleedout reads it already. Links are followed first, so one folder can't be added twice.
 pub fn add_folder(p: Places, mut s: State, chosen: str) needs { std.sys.Fs } {
     let path = std.sys.Fs.resolve(chosen) ?? chosen.clone()
     if path.len() > 1 && path.ends_with("/") { path = path[0..path.len() - 1].clone() }
     let downloads = "${p.home}/Downloads"
     if path == (std.sys.Fs.resolve(downloads) ?? downloads.clone()) || !path.starts_with("/") || path.contains("\n") {
-        s.note = if path.contains("\n") { "Cull can't use a folder with a line break in its name." } else { "Downloads is always included. Use the button on its row for its subfolders." }
+        s.note = if path.contains("\n") { "Bleedout can't use a folder with a line break in its name." } else { "Downloads is always included. Use the button on its row for its subfolders." }
         return
     }
     if !s.add_spot(path) { s.note = "${shorten(folder_name(path), 40)} is already on the list." }

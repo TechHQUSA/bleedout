@@ -1,5 +1,5 @@
 /// Drives the real screens and real file code, with no window and only temporary files.
-namespace cull
+namespace bleedout
 
 priv fn frames(mut w: ui.Scene<Msg>, mut s: State, mut sh: ui.FakeShell, from_ms: u64, to_ms: u64) {
     let t = from_ms
@@ -36,7 +36,7 @@ test "dragging the card left cuts it and right arrow keeps the next" {
 
 test "scanning takes loose downloads and Desktop screenshots only" {
     provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("cull")?
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
         let home = t.path().clone()
         defer std.r#test.TempDir.close_quiet(move t)
         std.sys.Fs.make_dir_all("$home/Downloads/folder")?
@@ -59,7 +59,7 @@ test "scanning takes loose downloads and Desktop screenshots only" {
 
 test "a file that changed after the swipe is never moved" {
     provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("cull")?
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
         let home = t.path().clone()
         defer std.r#test.TempDir.close_quiet(move t)
         std.sys.Fs.make_dir_all("$home/Downloads")?
@@ -105,7 +105,7 @@ priv fn run_move(home: str, dest: str) -> str needs { std.sys.Fs, std.sys.Proces
 
 test "moving copies the file, never overwrites, and spots an identical copy" {
     provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("cull")?
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
         let home = t.path().clone()
         defer std.r#test.TempDir.close_quiet(move t)
         let dest = "$home/3D Prints"
@@ -126,7 +126,7 @@ test "moving copies the file, never overwrites, and spots an identical copy" {
 
 test "same size is not enough to be a duplicate" {
     provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("cull")?
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
         let home = t.path().clone()
         defer std.r#test.TempDir.close_quiet(move t)
         std.sys.write_text("$home/a", "same!")?
@@ -138,7 +138,7 @@ test "same size is not enough to be a duplicate" {
 
 test "cuts go first, then kept files move together while you sort" {
     provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("cull")?
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
         let home = t.path().clone()
         defer std.r#test.TempDir.close_quiet(move t)
         let dest = "$home/Prints"
@@ -186,7 +186,7 @@ test "cuts go first, then kept files move together while you sort" {
 
 test "when the folder is missing, every file stays and is offered again" {
     provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("cull")?
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
         let home = t.path().clone()
         defer std.r#test.TempDir.close_quiet(move t)
         for d in ["Downloads", "cache"] { std.sys.Fs.make_dir_all("$home/$d")? }
@@ -206,7 +206,7 @@ test "when the folder is missing, every file stays and is offered again" {
 
 test "the blood switch is remembered" {
     provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("cull")?
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
         let home = t.path().clone()
         defer std.r#test.TempDir.close_quiet(move t)
         std.sys.Fs.make_dir_all("$home/Downloads")?
@@ -227,7 +227,7 @@ test "the blood switch is remembered" {
 
 test "duplicates are found among several files of one size, and empty files never match" {
     provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("cull")?
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
         let home = t.path().clone()
         defer std.r#test.TempDir.close_quiet(move t)
         let list: Vec<str> = []
@@ -236,5 +236,23 @@ test "duplicates are found among several files of one size, and empty files neve
             list.push("$home/${p.0}")
         }
         assert group_copies(list) == "1\t$home/a\n2\t$home/b\n1\t$home/c\n2\t$home/e\n1\t$home/f\n"
+    }
+}
+
+test "choices and settings from the old name come along once" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
+        let home = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all("$home/Cull")?
+        std.sys.write_text("$home/Cull/decisions.tsv", "keep\t1\t2\t/a\n")?
+        std.sys.write_text("$home/Cull/settings.tsv", "blood\toff\n")?
+        bring_old_data("$home/Cull", "$home/Bleedout")?
+        assert std.sys.Fs.read_text("$home/Bleedout/decisions.tsv")? == "keep\t1\t2\t/a\n" && std.sys.Fs.exists("$home/Cull/decisions.tsv")?
+        assert std.sys.Fs.read_text("$home/Bleedout/settings.tsv")? == "blood\toff\n" && !std.sys.Fs.exists("$home/Bleedout/folders.tsv")?
+        // Later starts must not bring the old choices back over newer ones.
+        std.sys.write_text("$home/Bleedout/decisions.tsv", "cut\t1\t2\t/b\n")?
+        bring_old_data("$home/Cull", "$home/Bleedout")?
+        assert std.sys.Fs.read_text("$home/Bleedout/decisions.tsv")? == "cut\t1\t2\t/b\n"
     }
 }

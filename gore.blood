@@ -1,7 +1,7 @@
 /// Moving blood, shared by every app we write in Blood: drips that run from the top edge, and splatter you can throw.
 /// Everything is a function of time, so nothing is stored per drop. It stops when nobody is looking.
 /// Call `Gore.step` once per turn, draw `gore_back` behind the page and `gore_front` over it.
-namespace cull
+namespace bleedout
 
 const DARK: u32 = 0x7a0912
 const WET: u32 = 0xff6b66

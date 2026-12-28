@@ -1,5 +1,5 @@
-/// Draws STL and 3MF models. Runs in its own process (`Cull --render`), so a huge model can't stall the window.
-namespace cull.mesh
+/// Draws STL and 3MF models. Runs in its own process (`Bleedout --render`), so a huge model can't stall the window.
+namespace bleedout.mesh
 
 @derive(Copy)
 pub struct V3 { pub x: f32, pub y: f32, pub z: f32 }
@@ -364,7 +364,7 @@ pub fn best_picture(names: Vec<str>) -> Option<str> {
     .None
 }
 
-/// Slicers save pictures with no background. Black plastic would vanish on Cull's dark card, so it gets a light one.
+/// Slicers save pictures with no background. Black plastic would vanish on Bleedout's dark card, so it gets a light one.
 priv fn on_backdrop(pic: image.Image) -> Option<Vec<u8>> {
     let sum: u64 = 0
     let n: u64 = 0
@@ -410,7 +410,7 @@ priv fn read_3mf(path: str) -> Option<Vec<u8>> needs { std.sys.Process } {
     draw_model(m)
 }
 
-/// `Cull --render IN OUT`. Returns `.None` when these arguments are not for the renderer.
+/// `Bleedout --render IN OUT`. Returns `.None` when these arguments are not for the renderer.
 pub fn cli() -> Option<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let a = std.os.args()
     if a.len() != 3 || a[0] != "--render" { return .None }

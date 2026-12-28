@@ -1,21 +1,21 @@
 /// Developer tool: draws 3000 frames of the busiest screen without a window and prints the average time in microseconds.
 /// `record-profile.sh` also uses it to learn which drawing code is busy.
-namespace cull.bench
-priv fn old_on(mut s: cull.State, move m: cull.Msg, move c: ui.Cmds<cull.Msg>) -> ui.Cmds<cull.Msg> { cull.on(mut s, move m, mut c); move c }
+namespace bleedout.bench
+priv fn old_on(mut s: bleedout.State, move m: bleedout.Msg, move c: ui.Cmds<bleedout.Msg>) -> ui.Cmds<bleedout.Msg> { bleedout.on(mut s, move m, mut c); move c }
 pub fn main() -> u8 needs { std.sys.Stdio } {
-    let s = cull.State {}
-    for i in 0..600u64 { s.items.push(cull.Item { path: "/t/$i.pdf", name: "$i.pdf", size: 1000 + i, mtime: 1, inode: i, source: .Downloads, twin: i / 3 }) }
+    let s = bleedout.State {}
+    for i in 0..600u64 { s.items.push(bleedout.Item { path: "/t/$i.pdf", name: "$i.pdf", size: 1000 + i, mtime: 1, inode: i, source: .Downloads, twin: i / 3 }) }
     s.rebuild_queue()
-    let w = ui.Scene.open<cull.Msg>(1024, 1000.0, 760.0)
+    let w = ui.Scene.open<bleedout.Msg>(1024, 1000.0, 760.0)
     let sh = ui.FakeShell {}
     let total: u64 = 0
     for i in 0..3000u64 {
         if i % 130 == 0 { for _ in 0..3u64 { s.gore.fling(-1.0, true) } }
         s.gore.step(1_000_000_000 + i * 16_000_000)
-        w.input_with(mut s, .Tick { now_ns: i * 16_000_000 }, cull.draw, old_on)
+        w.input_with(mut s, .Tick { now_ns: i * 16_000_000 }, bleedout.draw, old_on)
         let a = std.perf.now_ns()
         w.invalidate()
-        let _ = w.step_with(s, mut sh, ui.OutlineText {}, cull.draw)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedout.draw)
         total += std.perf.now_ns() - a
     }
     std.sys.Stdio.eprintln("${total / 3_000_000}")

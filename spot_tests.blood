@@ -1,5 +1,5 @@
 /// Folders you add: reading them, remembering them, and never losing a file or a choice.
-namespace cull
+namespace bleedout
 
 priv fn home_with(home: str, dirs: Vec<str>) -> Places needs { std.sys.Fs } fails { std.sys.IoError } {
     for d in dirs { std.sys.Fs.make_dir_all("$home/$d")? }
@@ -27,7 +27,7 @@ priv fn finish_all(p: Places, mut s: State) needs { std.sys.Fs, std.sys.Process,
 
 test "an added folder shows its loose files, and the settings remember it" {
     provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("cull")?
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
         let raw = t.path().clone()
         defer std.r#test.TempDir.close_quiet(move t)
         let home = std.sys.Fs.resolve(raw)?
@@ -53,7 +53,7 @@ test "an added folder shows its loose files, and the settings remember it" {
 
 test "the same folder can't be added twice, and Downloads is always there" {
     provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("cull")?
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
         let raw = t.path().clone()
         defer std.r#test.TempDir.close_quiet(move t)
         let home = std.sys.Fs.resolve(raw)?
@@ -70,7 +70,7 @@ test "the same folder can't be added twice, and Downloads is always there" {
 
 test "a Desktop screenshot found twice is one file, not its own duplicate" {
     provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("cull")?
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
         let raw = t.path().clone()
         defer std.r#test.TempDir.close_quiet(move t)
         let home = std.sys.Fs.resolve(raw)?
@@ -82,7 +82,7 @@ test "a Desktop screenshot found twice is one file, not its own duplicate" {
         read_all(p, mut s)
         assert s.items.len() == 2
         assert std.text.count(s.suspects(), "Screenshot 1.png") == 1
-        // Taking Desktop off the list leaves the screenshot, which Cull always reads.
+        // Taking Desktop off the list leaves the screenshot, which Bleedout always reads.
         s.drop_spot(0)
         assert s.left() == 1 && verdict_of(s, "$home/Desktop/Screenshot 1.png") is .Some(_) && verdict_of(s, "$home/Desktop/notes.txt") is .None
     }
@@ -90,7 +90,7 @@ test "a Desktop screenshot found twice is one file, not its own duplicate" {
 
 test "a removed folder can't lose a file, and its choices come back with it" {
     provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("cull")?
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
         let raw = t.path().clone()
         defer std.r#test.TempDir.close_quiet(move t)
         let home = std.sys.Fs.resolve(raw)?
@@ -117,7 +117,7 @@ test "a removed folder can't lose a file, and its choices come back with it" {
 
 test "choices for a drive that isn't plugged in are kept until it comes back" {
     provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("cull")?
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
         let raw = t.path().clone()
         defer std.r#test.TempDir.close_quiet(move t)
         let home = std.sys.Fs.resolve(raw)?
@@ -160,7 +160,7 @@ test "files that arrive never change the card you are on" {
 
 test "nothing joins the pile while you review, so nothing unseen can be cut" {
     provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("cull")?
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
         let raw = t.path().clone()
         defer std.r#test.TempDir.close_quiet(move t)
         let home = std.sys.Fs.resolve(raw)?
@@ -182,16 +182,16 @@ test "nothing joins the pile while you review, so nothing unseen can be cut" {
     }
 }
 
-test "a drive with no Trash gets a Cull Trash folder, and nothing is overwritten" {
+test "a drive with no Trash gets a Bleedout Trash folder, and nothing is overwritten" {
     provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("cull")?
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
         let raw = t.path().clone()
         defer std.r#test.TempDir.close_quiet(move t)
         let home = std.sys.Fs.resolve(raw)?
         // The stand-in Trash refuses every file, like macOS does on a network folder.
-        let p = home_with(home, ["Downloads", "Share/Cull Trash", "Prints", "cache"])?
+        let p = home_with(home, ["Downloads", "Share/Bleedout Trash", "Prints", "cache"])?
         std.sys.write_text("$home/Share/it's $$1.zip", "cut me")?
-        std.sys.write_text("$home/Share/Cull Trash/it's $$1.zip", "an older cut")?
+        std.sys.write_text("$home/Share/Bleedout Trash/it's $$1.zip", "an older cut")?
         std.sys.write_text("$home/Share/part.stl", "model")?
         std.sys.write_text("$home/Downloads/mine.zip", "local")?
         let s = load(p)
@@ -202,17 +202,17 @@ test "a drive with no Trash gets a Cull Trash folder, and nothing is overwritten
         for it in mut s.items { it.verdict = if it.name == "part.stl" { .Keep } else { .Cut } }
         finish_all(p, mut s)
         assert s.aside == 2 && s.trashed == 0 && s.mover.moved == 1 && s.mover.aside == 1 && s.aside_in.len() == 1
-        assert std.sys.Fs.read_text("$home/Share/Cull Trash/it's $$1.zip")? == "an older cut"
-        assert std.sys.Fs.read_text("$home/Share/Cull Trash/it's $$1 2.zip")? == "cut me"
-        assert std.sys.Fs.read_text("$home/Share/Cull Trash/part.stl")? == "model" && std.sys.Fs.read_text("$home/Prints/part.stl")? == "model"
+        assert std.sys.Fs.read_text("$home/Share/Bleedout Trash/it's $$1.zip")? == "an older cut"
+        assert std.sys.Fs.read_text("$home/Share/Bleedout Trash/it's $$1 2.zip")? == "cut me"
+        assert std.sys.Fs.read_text("$home/Share/Bleedout Trash/part.stl")? == "model" && std.sys.Fs.read_text("$home/Prints/part.stl")? == "model"
         // Downloads has a real Trash, so a refusal there is reported and the file stays.
-        assert s.skipped.len() == 1 && std.sys.Fs.exists("$home/Downloads/mine.zip")? && !std.sys.Fs.exists("$home/Downloads/Cull Trash")?
+        assert s.skipped.len() == 1 && std.sys.Fs.exists("$home/Downloads/mine.zip")? && !std.sys.Fs.exists("$home/Downloads/Bleedout Trash")?
     }
 }
 
 test "a kept file that moves into a scanned folder isn't asked about again" {
     provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("cull")?
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
         let raw = t.path().clone()
         defer std.r#test.TempDir.close_quiet(move t)
         let home = std.sys.Fs.resolve(raw)?
@@ -252,12 +252,12 @@ test "of two copies, the one already in its folder stays" {
 
 test "subfolders skip apps, libraries, code projects, links and hidden folders" {
     provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("cull")?
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
         let raw = t.path().clone()
         defer std.r#test.TempDir.close_quiet(move t)
         let home = std.sys.Fs.resolve(raw)?
-        let p = home_with(home, ["Downloads", "cache", "Work/a/b", "Work/Tool.app/Contents", "Work/Pics.photoslibrary/originals", "Work/site/.git", "Work/site/src", "Work/node_modules/x", "Work/.secret", "Work/Cull Trash", "Work/robot", "Outside"])?
-        for f in ["Work/top.txt", "Work/a/one.txt", "Work/a/b/two\tparts.txt", "Work/Tool.app/Contents/no1.txt", "Work/Pics.photoslibrary/originals/no2.jpg", "Work/site/no3.txt", "Work/site/src/no4.txt", "Work/node_modules/x/no5.js", "Work/.secret/no6.txt", "Work/Cull Trash/no7.txt", "Work/robot/platformio.ini", "Work/robot/no8.txt", "Outside/no9.txt"] {
+        let p = home_with(home, ["Downloads", "cache", "Work/a/b", "Work/Tool.app/Contents", "Work/Pics.photoslibrary/originals", "Work/site/.git", "Work/site/src", "Work/node_modules/x", "Work/.secret", "Work/Bleedout Trash", "Work/robot", "Outside"])?
+        for f in ["Work/top.txt", "Work/a/one.txt", "Work/a/b/two\tparts.txt", "Work/Tool.app/Contents/no1.txt", "Work/Pics.photoslibrary/originals/no2.jpg", "Work/site/no3.txt", "Work/site/src/no4.txt", "Work/node_modules/x/no5.js", "Work/.secret/no6.txt", "Work/Bleedout Trash/no7.txt", "Work/robot/platformio.ini", "Work/robot/no8.txt", "Outside/no9.txt"] {
             std.sys.write_text("$home/$f", "text of $f")?
         }
         std.sys.Fs.symlink("$home/Outside", "$home/Work/link")?
@@ -286,7 +286,7 @@ test "subfolders skip apps, libraries, code projects, links and hidden folders" 
 
 test "Downloads can include its subfolders, and its files keep their filter" {
     provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("cull")?
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
         let raw = t.path().clone()
         defer std.r#test.TempDir.close_quiet(move t)
         let home = std.sys.Fs.resolve(raw)?
@@ -324,7 +324,7 @@ test "a full read of one folder keeps choices for a drive that is away" {
 
 test "overlapping folders never show a file twice, and removing one leaves the other's files" {
     provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("cull")?
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
         let raw = t.path().clone()
         defer std.r#test.TempDir.close_quiet(move t)
         let home = std.sys.Fs.resolve(raw)?
@@ -342,9 +342,9 @@ test "overlapping folders never show a file twice, and removing one leaves the o
     }
 }
 
-test "Cull Trash sits in the added folder and remembers the subfolder" {
+test "Bleedout Trash sits in the added folder and remembers the subfolder" {
     provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("cull")?
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
         let raw = t.path().clone()
         defer std.r#test.TempDir.close_quiet(move t)
         let home = std.sys.Fs.resolve(raw)?
@@ -360,16 +360,16 @@ test "Cull Trash sits in the added folder and remembers the subfolder" {
         for it in mut s.items { it.verdict = if it.name == "part.stl" { .Keep } else { .Cut } }
         finish_all(p, mut s)
         assert s.aside == 3 && s.skipped.is_empty() && s.aside_in.len() == 1
-        assert std.sys.Fs.read_text("$home/Share/Cull Trash/a [1]/b/x.zip")? == "deep one"
-        assert std.sys.Fs.read_text("$home/Share/Cull Trash/a [1]/part.stl")? == "model"
-        assert std.sys.Fs.read_text("$home/Share/Cull Trash/x.zip")? == "loose one"
-        assert !std.sys.Fs.exists("$home/Share/a [1]/b/Cull Trash")?
+        assert std.sys.Fs.read_text("$home/Share/Bleedout Trash/a [1]/b/x.zip")? == "deep one"
+        assert std.sys.Fs.read_text("$home/Share/Bleedout Trash/a [1]/part.stl")? == "model"
+        assert std.sys.Fs.read_text("$home/Share/Bleedout Trash/x.zip")? == "loose one"
+        assert !std.sys.Fs.exists("$home/Share/a [1]/b/Bleedout Trash")?
     }
 }
 
 test "nothing from an encrypted vault or a backup store ever shows, even when picked directly" {
     provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("cull")?
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
         let raw = t.path().clone()
         defer std.r#test.TempDir.close_quiet(move t)
         let home = std.sys.Fs.resolve(raw)?

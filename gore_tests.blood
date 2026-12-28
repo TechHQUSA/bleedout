@@ -1,4 +1,4 @@
-namespace cull
+namespace bleedout
 
 priv fn at_ms(mut g: Gore, ms: u64) { g.step(1_000_000_000 + ms * 1_000_000) }
 

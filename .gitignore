@@ -6,6 +6,6 @@
 *.exp
 *.o
 *.obj
-/cull
+/bleedout
 
 /dist/

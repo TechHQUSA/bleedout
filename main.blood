@@ -1,5 +1,5 @@
 /// The window and the loop. Drawing never waits for the disk: previews load ahead, one picture per turn.
-namespace cull
+namespace bleedout
 
 /// Cards to prepare ahead of the one on screen.
 const AHEAD: u64 = 8
@@ -121,7 +121,7 @@ pub fn pump(p: Places, mut s: State, mut l: Loader, mut win: ui.Window) -> bool
 }
 
 pub fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    sh.window_with(ui.app.MAIN, "Cull", ui.app.WindowSpec {
+    sh.window_with(ui.app.MAIN, "Bleedout", ui.app.WindowSpec {
         kind: .Standard { initial_size: ui.app.Size { w: 1000.0, h: 760.0 }, min: .Some(ui.app.Size { w: 980.0, h: 520.0 }) }
     })
     if busy(s) { sh.every("pump", std.time.millis(30), .Tick) }
@@ -134,11 +134,11 @@ pub fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
 
 pub fn main() -> u8 needs { std.sys.Stdio } {
     provide { ui.WindowHost, std.sys.Host, ui.desktop.Host.Live, ui.desktop.DesktopSys } {
-        if cull.mesh.cli() is .Some(code) { return code }
+        if bleedout.mesh.cli() is .Some(code) { return code }
         if copies_cli() is .Some(code) { return code }
         if scan_cli() is .Some(code) { return code }
         let p = places() catch { std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("Cull can't write to $path")
+            std.sys.Stdio.eprintln("Bleedout can't write to $path")
             return 1
         } }
         let s = load(p)

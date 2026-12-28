@@ -1,5 +1,5 @@
 /// The screens. Colours come from `theme.blood`: red cuts, bone keeps.
-namespace cull
+namespace bleedout
 
 priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
 
@@ -145,14 +145,14 @@ priv fn draw_swipe(s: State, mut v: ui.View<Msg>) {
             card(s, ix, true, w, h, mut v)
         } else {
             v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0, pad: ui.Insets.xy(80.0, 0.0) }) { mut v =>
-                if !s.problem.is_empty() { message(mut v, "Cull needs permission", s.problem) }
+                if !s.problem.is_empty() { message(mut v, "Bleedout needs permission", s.problem) }
                 else if pending > 0 {
                     message(mut v, "That's the whole pile", "Check ${files(pending)}, then finish.")
                     v.button_styled("go", "Review ${files(pending)}", v.style(button_style(BONE, BONE_HI)), .Review)
                 } else if s.reading() {
                     message(mut v, "Reading your folders", "Network folders can take a few seconds.")
                 } else {
-                    message(mut v, "Nothing left to sort", "New downloads and screenshots will show up the next time you open Cull.")
+                    message(mut v, "Nothing left to sort", "New downloads and screenshots will show up the next time you open Bleedout.")
                     if s.count(.Keep) > 0 { v.button_styled("again", "Go through kept files again", v.style(button_style(LINE, LINE_HI)), .Recheck) }
                     v.button_styled("add", "Scan another folder", v.style(button_style(LINE, LINE_HI)), .AddSpot)
                 }
@@ -324,7 +324,7 @@ priv fn section(mut v: ui.View<Msg>, key: str, title: str, body: str) {
     }
 }
 
-/// The folders Cull reads: the fixed ones first, then yours.
+/// The folders Bleedout reads: the fixed ones first, then yours.
 priv fn draw_spots(s: State, wide: u64, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { bg: .Some(rgb(CARD)), radius: 10.0, pad: ui.Insets.xy(16.0, 10.0) })
     let line = ui.Box { h: .Fixed { pt: 60.0 }, align: .Center, gap: 12.0, style: st }
@@ -386,7 +386,7 @@ priv fn draw_folders(s: State, mut v: ui.View<Msg>) {
     v.row("top", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 22.0, top: 4.0, right: 22.0, bottom: 14.0 } }) { mut v =>
         v.col("words", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
             v.text("h", "Settings", v.style(type_style(18.0, ui.FACE_SEMIBOLD, TEXT)))
-            v.text("p", "Choose where Cull looks, and where the files you keep go.", v.style(type_style(13.0, ui.FACE_REGULAR, SOFT)))
+            v.text("p", "Choose where Bleedout looks, and where the files you keep go.", v.style(type_style(13.0, ui.FACE_REGULAR, SOFT)))
         }
         v.button_styled("back", "Done", v.style(button_style(BONE, BONE_HI)), .Back)
     }
@@ -410,7 +410,7 @@ priv fn draw_folders(s: State, mut v: ui.View<Msg>) {
                 v.button_styled("pick", if dest.is_empty() { "Choose folder" } else { "Change" }, v.style(button_style(LINE, LINE_HI)), .Pick { slot: i })
             }
         }
-        section(mut v, "look", "Appearance", "How Cull looks.")
+        section(mut v, "look", "Appearance", "How Bleedout looks.")
         let card_st = v.style(ui.Style { bg: .Some(rgb(CARD)), radius: 10.0, pad: ui.Insets.xy(16.0, 10.0) })
         v.row("blood", ui.Box { h: .Fixed { pt: 60.0 }, align: .Center, gap: 12.0, style: card_st }) { mut v =>
             v.col("words", ui.Box { gap: 3.0 }) { mut v =>
@@ -446,7 +446,7 @@ priv fn draw_done(s: State, mut v: ui.View<Msg>) {
         }
         let m = s.mover
         let where = if m.moved == 1 { "its folder" } else { "their folders" }
-        let title = if s.trashed == 0 && s.aside > m.aside { "${files(s.aside - m.aside)} moved to Cull Trash" } else if s.trashed > 0 { "${files(s.trashed)} moved to the Trash" }
+        let title = if s.trashed == 0 && s.aside > m.aside { "${files(s.aside - m.aside)} moved to Bleedout Trash" } else if s.trashed > 0 { "${files(s.trashed)} moved to the Trash" }
             else if m.running() { "Moving your files" }
             else if m.moved > 0 { "${files(m.moved)} moved to $where" } else { "Nothing was moved" }
         let freed = s.trashed_bytes + m.moved_bytes - m.aside_bytes
@@ -462,7 +462,7 @@ priv fn draw_done(s: State, mut v: ui.View<Msg>) {
             v.text("moved", "${files(m.moved)} moved to $where.", small)
         }
         if s.aside > 0 {
-            v.text("aside", "${files(s.aside)} went to a folder named Cull Trash in ${names_of(folder_names(s.aside_in))}, because that drive has no Trash. Delete that folder to free ${human(s.aside_bytes)}.", small)
+            v.text("aside", "${files(s.aside)} went to a folder named Bleedout Trash in ${names_of(folder_names(s.aside_in))}, because that drive has no Trash. Delete that folder to free ${human(s.aside_bytes)}.", small)
         }
         for i in 0..m.offline.len() {
             v.text("off$i", "${folder_name(m.offline[i])} isn't connected. Open it in Finder, then finish again.", small)

@@ -4,7 +4,7 @@
 set -eu
 cd "$(dirname "$0")"
 PATH="$HOME/.blood/bin:$PATH"
-W=$(mktemp -d /tmp/cull-profile.XXXXXX)
+W=$(mktemp -d /tmp/bleedout-profile.XXXXXX)
 trap 'rm -rf "$W"' EXIT
 python3 - "$W" <<'P'
 import struct, math, zipfile, sys
@@ -24,16 +24,16 @@ x = '<model><resources><object id="1"><mesh><vertices>' + ''.join('<vertex x="%f
 x += '</vertices><triangles>' + ''.join('<triangle v1="%d" v2="%d" v3="%d"/>' % t for t in T)
 x += '</triangles></mesh></object></resources><build><item objectid="1"/></build></model>'
 with zipfile.ZipFile(O+'t.3mf', 'w', zipfile.ZIP_DEFLATED) as z: z.writestr('3D/3dmodel.model', x)
-for i in range(3): open(O+'same%d' % i, 'wb').write(b'cull'*1000000)
+for i in range(3): open(O+'same%d' % i, 'wb').write(b'bleedout'*1000000)
 open(O+'list', 'w').write(''.join(O+'same%d\n' % i for i in range(3)))
 P
 mkdir "$W/raw"
 for e in main bench.main; do
-  blood build "cull.$e" --release --opt=z --lto=full --pgo=generate="$W/raw" -o "$W/$e"
+  blood build "bleedout.$e" --release --opt=z --lto=full --pgo=generate="$W/raw" -o "$W/$e"
 done
 "$W/main" --render "$W/t.stl" "$W/o.png"
 "$W/main" --render "$W/t.3mf" "$W/o.png"
 "$W/main" --copies "$W/list" "$W/out"
 "$W/bench.main"
-xcrun llvm-profdata merge -sparse -o assets/cull.profdata "$W"/raw/*.profraw
-echo "Recorded assets/cull.profdata"
+xcrun llvm-profdata merge -sparse -o assets/bleedout.profdata "$W"/raw/*.profraw
+echo "Recorded assets/bleedout.profdata"

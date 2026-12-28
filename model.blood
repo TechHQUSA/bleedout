@@ -1,5 +1,5 @@
-/// Cull's rules: which files show up, what a swipe does, and how to undo it. No file access here.
-namespace cull
+/// Bleedout's rules: which files show up, what a swipe does, and how to undo it. No file access here.
+namespace bleedout
 
 @derive(Copy, Eq)
 pub enum Verdict { Undecided, Keep, Cut }
@@ -21,7 +21,7 @@ pub struct Item {
     pub inode: u64
     pub source: Source
     pub verdict: Verdict = .Undecided
-    /// Found in a folder you added, not in the ones Cull always reads.
+    /// Found in a folder you added, not in the ones Bleedout always reads.
     pub added: bool = false
     /// Already in the Trash or moved to its folder, or its folder was taken off the list.
     pub gone: bool = false
@@ -41,11 +41,11 @@ pub struct Rule { pub key: str, pub dest: str }
 /// One row on the Folders screen.
 pub struct TypeRow { pub key: str, pub count: u64, pub bytes: u64 }
 
-/// What came back when Cull tried to read a folder you added.
+/// What came back when Bleedout tried to read a folder you added.
 @derive(Copy, Eq)
 pub enum Reach { Reading, Ready, Partly, Missing, Blocked, Slow }
 
-/// A folder Cull reads in the background. `deep` includes the folders inside it.
+/// A folder Bleedout reads in the background. `deep` includes the folders inside it.
 /// Downloads is one of these only while its subfolders are on.
 pub struct Spot {
     pub path: str
@@ -87,7 +87,7 @@ pub struct Mover {
     pub total_bytes: u64 = 0
     pub moved: u64 = 0
     pub moved_bytes: u64 = 0
-    /// Originals that went to "Cull Trash" instead of the Trash.
+    /// Originals that went to "Bleedout Trash" instead of the Trash.
     pub aside: u64 = 0
     pub aside_bytes: u64 = 0
     pub stuck: Vec<str> = []
@@ -136,7 +136,7 @@ pub struct State {
     pub run: u64 = 0
     pub seq: u64 = 0
     pub copies_answer: str = ""
-    /// Files set aside in "Cull Trash", because their drive has no Trash.
+    /// Files set aside in "Bleedout Trash", because their drive has no Trash.
     pub aside: u64 = 0
     pub aside_bytes: u64 = 0
     pub aside_in: Vec<str> = []
@@ -207,7 +207,7 @@ pub fn ext_of(name: str) -> str {
     if e.starts_with(".") { e[1..e.len()].clone() } else { e }
 }
 
-/// Cull draws these itself.
+/// Bleedout draws these itself.
 pub fn is_model(name: str) -> bool { let e = ext_of(name); e == "stl" || e == "3mf" }
 
 /// Quick Look answers for these. It hangs on most other types, so those show their file icon.
@@ -739,7 +739,7 @@ priv fn saved_path(line: str) -> str {
 }
 
 /// Gives saved choices back to their files. Lines without a file wait in `parked`.
-/// A `*` instead of the date matches any date: Cull moved that file itself.
+/// A `*` instead of the date matches any date: Bleedout moved that file itself.
 pub fn restore(mut s: State, saved: str) {
     let at: Map<str, u64> = Map.new()
     for i in 0..s.items.len() { if !s.items[i].gone { at.insert(s.items[i].path.clone(), i) } }
@@ -827,7 +827,7 @@ pub fn State.drop_spot(mut s: State, slot: u64) {
 /// Takes files out of the pile when no folder on the list holds them any more. Nothing on disk changes.
 priv fn State.let_go(mut s: State) {
     for i in 0..s.items.len() {
-        // Files Cull always reads stay, and so do files on their way to a folder.
+        // Files Bleedout always reads stay, and so do files on their way to a folder.
         if !s.items[i].added || s.items[i].gone || s.items[i].leaving || !s.home_of(s.items[i].path).is_empty() { continue }
         s.parked.push(line_of(s.items[i]))
         s.items[i].verdict = .Undecided

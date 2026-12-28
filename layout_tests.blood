@@ -1,5 +1,5 @@
 /// Every screen, at the normal and the smallest window size: nothing under the window buttons, nothing cut off.
-namespace cull
+namespace bleedout
 
 const SIZES: [(f32, f32); 2] = [(1000.0, 760.0), (980.0, 520.0)]
 
@@ -31,7 +31,7 @@ priv fn screens() -> Vec<State> {
     swipe.drag = 80.0
     out.push(move swipe)
     let empty = State {}
-    empty.problem = "Cull can't read Downloads. Allow it in System Settings > Privacy & Security > Files and Folders, then open Cull again."
+    empty.problem = "Bleedout can't read Downloads. Allow it in System Settings > Privacy & Security > Files and Folders, then open Bleedout again."
     out.push(move empty)
     for m in [Msg.Review, Msg.Folders, Msg.Copies] { let s = crowded(); on(mut s, m, mut c); out.push(move s) }
     let half = crowded()

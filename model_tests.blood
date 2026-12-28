@@ -1,4 +1,4 @@
-namespace cull
+namespace bleedout
 
 priv fn item(name: str, size: u64, source: Source) -> Item {
     Item { path: "/t/$name", name: name.clone(), size, mtime: 7, inode: size, source }
