@@ -9,7 +9,8 @@ const MAX_THUMBS: u64 = 220
 pub struct Loader { pub asked: Set<u64> = Set.new() }
 
 pub fn busy(s: State) -> bool {
-    if s.unsaved || s.rules_unsaved || s.settings_unsaved || !s.jobs.is_empty() || s.screen == .Finishing { return true }
+    if s.unsaved || s.rules_unsaved || s.settings_unsaved || !s.jobs.is_empty() || s.recount || s.screen == .Finishing { return true }
+    for sp in s.spots { if sp.reach == .Reading && sp.answer.is_empty() { return true } }
     if s.screen == .Swipe {
         for n in 0..AHEAD { if s.ahead(n) is .Some(ix) && pic_of(s.pics, ix) is .None { return true } }
     }
@@ -56,12 +57,13 @@ priv fn drop_pics(mut pics: Vec<Pic>, keep: Vec<u64>, mut win: ui.Window) needs 
 }
 
 /// Things the user asked for. Kept apart from `pump` because the folder picker blocks until it closes.
-pub fn do_jobs(p: Places, mut s: State) needs { std.sys.Process, ui.desktop.Host } {
+pub fn do_jobs(p: Places, mut s: State) needs { std.sys.Process, std.sys.Fs, ui.desktop.Host } {
     let jobs = std.mem.take(mut s.jobs)
     for j in jobs { match j {
         .Look { ix } => look(s.items[ix])
         .OpenTrash => open_trash(p)
         .Pick { slot } => pick_folder(mut s, slot)
+        .AddSpot => pick_spots(p, mut s)
     } }
 }
 
@@ -75,7 +77,9 @@ pub fn pump(p: Places, mut s: State, mut l: Loader, mut win: ui.Window) -> bool
     if s.settings_unsaved && save_settings(p, s) { s.settings_unsaved = false }
     // Cuts are quick and copies are slow, so the Trash always goes first.
     if s.to_trash.is_empty() && move_step(p, mut s) { changed = true }
-    if s.looking_for_copies && s.screen != .Finishing && take_copies(p, mut s) { s.looking_for_copies = false; changed = true }
+    if s.looking_for_copies && s.screen != .Finishing && take_copies(mut s) { s.looking_for_copies = false; changed = true }
+    if spot_step(p, mut s) { changed = true }
+    if s.recount { s.recount = false; if start_copy_scan(p, mut s) { s.looking_for_copies = true } }
     match s.screen {
         .Swipe => {
             let keep: Vec<u64> = []
@@ -121,7 +125,7 @@ pub fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
         kind: .Standard { initial_size: ui.app.Size { w: 1000.0, h: 760.0 }, min: .Some(ui.app.Size { w: 980.0, h: 520.0 }) }
     })
     if busy(s) { sh.every("pump", std.time.millis(30), .Tick) }
-    else if s.mover.running() { sh.every("pump", std.time.millis(100), .Tick) }
+    else if s.mover.running() || s.reading() { sh.every("pump", std.time.millis(100), .Tick) }
     else if s.looking_for_copies { sh.every("pump", std.time.millis(250), .Tick) }
     let ms = s.gore.every_ms().to_i64()
     if ms > 0 { sh.every("blood", std.time.millis(ms), .Tick) }
@@ -132,12 +136,13 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
     provide { ui.WindowHost, std.sys.Host, ui.desktop.Host.Live, ui.desktop.DesktopSys } {
         if cull.mesh.cli() is .Some(code) { return code }
         if copies_cli() is .Some(code) { return code }
+        if scan_cli() is .Some(code) { return code }
         let p = places() catch { std.sys.IoError { path, .. } => {
             std.sys.Stdio.eprintln("Cull can't write to $path")
             return 1
         } }
         let s = load(p)
-        s.looking_for_copies = start_copy_scan(p, s)
+        s.looking_for_copies = start_copy_scan(p, mut s)
         s.gore.calm = reduce_motion()
         let l = Loader {}
         let r = ui.app.Runner.open<ui.app.Main, Msg>()

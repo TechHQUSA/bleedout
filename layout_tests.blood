@@ -8,7 +8,7 @@ priv fn crowded() -> State {
     for i in 0..40u64 {
         let ext = if i % 4 == 0 { "3mf" } else if i % 4 == 1 { "stl" } else if i % 4 == 2 { "png" } else { "pdf" }
         let name = if i % 5 == 0 { "a very long file name that someone downloaded twice from a web site number $i (1).$ext" } else { "part $i.$ext" }
-        s.items.push(Item { path: "/t/$name", name, size: 98_234_567 * (i + 1), mtime: 1_700_000_000_000_000_000, inode: i, source: if i % 4 == 2 { .Screenshots } else { .Downloads }, twin: i / 3 + 1 })
+        s.items.push(Item { path: "/t/$name", name, size: 98_234_567 * (i + 1), mtime: 1_700_000_000_000_000_000, inode: i, source: if i % 4 == 2 { .Screenshots } else if i % 4 == 3 { .Folder } else { .Downloads }, twin: i / 3 + 1 })
     }
     s.set_dest("stl", "/Volumes/3D/3D Prints/Some Quite Long Folder Name/And Another One Inside It/Finished Parts To Print Later")
     s.set_dest("3mf", "/Volumes/3D/3D Prints")
@@ -61,6 +61,34 @@ priv fn screens() -> Vec<State> {
     on(mut dry, .Blood { on: false }, mut c)
     on(mut dry, .Folders, mut c)
     out.push(move dry)
+    // Added folders in every state, with long names, on each screen that shows them.
+    let wide = crowded()
+    let long = "/Volumes/3D/Some Quite Long Folder Name That Goes On/And Another Very Long One Inside It For Good Measure"
+    for i in 0..wide.items.len() { if i % 4 == 3 || i % 5 == 0 { let it = wide.items[i].clone(); it.path = "$long/${it.name}"; it.added = true; it.source = .Folder; wide.items[i] = move it } }
+    wide.spots = [Spot { path: long.clone(), reach: .Ready }, Spot { path: "/Volumes/Photography", reach: .Missing }, Spot { path: "/Users/me/Documents", reach: .Blocked }, Spot { path: "/Volumes/Adrian", reach: .Slow }, Spot { path: "/a/b" }]
+    wide.mover.total = 1231
+    wide.mover.moved = 1128
+    wide.mover.waiting = [Move { item: wide.items[0].clone(), dest: "/x" }]
+    out.push(wide.clone())
+    for m in [Msg.Review, Msg.Folders, Msg.Copies] { let s = wide.clone(); on(mut s, m, mut c); out.push(move s) }
+    let noted = wide.clone()
+    on(mut noted, .Folders, mut c)
+    noted.note = "a folder name that is forty letters lon… is already on the list."
+    out.push(move noted)
+    let nothing = State {}
+    nothing.spots = [Spot { path: long.clone() }]
+    out.push(nothing.clone())
+    nothing.spots[0].reach = .Ready
+    out.push(move nothing)
+    let aside = crowded()
+    aside.screen = .Done
+    aside.aside = 7
+    aside.aside_bytes = 9_000_000
+    aside.aside_in = ["/Volumes/3D/3D Prints", long.clone()]
+    out.push(aside.clone())
+    aside.trashed = 12
+    aside.trashed_bytes = 5_000_000
+    out.push(move aside)
     let done = crowded()
     done.screen = .Done
     done.mover.moved = 11

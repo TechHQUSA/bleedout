@@ -5,10 +5,10 @@ namespace cull
 pub enum Verdict { Undecided, Keep, Cut }
 
 @derive(Copy, Eq)
-pub enum Source { Downloads, Screenshots }
+pub enum Source { Downloads, Screenshots, Folder }
 
 @derive(Copy, Eq)
-pub enum Filter { All, Screenshots, Downloads }
+pub enum Filter { All, Screenshots, Downloads, Folders }
 
 @derive(Copy, Eq)
 pub enum Screen { Swipe, Review, Folders, Copies, Finishing, Done }
@@ -21,7 +21,9 @@ pub struct Item {
     pub inode: u64
     pub source: Source
     pub verdict: Verdict = .Undecided
-    /// Already in the Trash or moved to its folder.
+    /// Found in a folder you added, not in the ones Cull always reads.
+    pub added: bool = false
+    /// Already in the Trash or moved to its folder, or its folder was taken off the list.
     pub gone: bool = false
     /// Being copied to its folder right now, so nothing else may touch it.
     pub leaving: bool = false
@@ -39,6 +41,19 @@ pub struct Rule { pub key: str, pub dest: str }
 /// One row on the Folders screen.
 pub struct TypeRow { pub key: str, pub count: u64, pub bytes: u64 }
 
+/// What came back when Cull tried to read a folder you added.
+@derive(Copy, Eq)
+pub enum Reach { Reading, Ready, Missing, Blocked, Slow }
+
+/// A folder you added. Only the loose files in it count, not the folders inside.
+pub struct Spot {
+    pub path: str
+    pub reach: Reach = .Reading
+    /// Where the background reader answers. Empty until it has started.
+    pub answer: str = ""
+    pub count: u64 = 0
+}
+
 /// A preview on the GPU. `failed` means macOS has no picture for this file, so the icon shows.
 @derive(Copy)
 pub struct Pic {
@@ -51,12 +66,12 @@ pub struct Pic {
 
 /// Things the user asked for that touch the disk. The main loop does them.
 @derive(Copy, Eq)
-pub enum Job { Look { ix: u64 }, OpenTrash, Pick { slot: u64 } }
+pub enum Job { Look { ix: u64 }, OpenTrash, Pick { slot: u64 }, AddSpot }
 
 pub struct Move { pub item: Item, pub dest: str }
 
 /// One file on its way. `status` is the file its background script answers in.
-pub struct Lane { pub job: Move, pub status: str, pub trashing: bool = false }
+pub struct Lane { pub job: Move, pub status: str, pub trashing: bool = false, pub landed: str = "" }
 
 /// Kept files on their way to their folders. Runs in the background, whatever screen is open.
 /// It holds its own copies of the items, because item numbers change after the Trash step.
@@ -70,6 +85,9 @@ pub struct Mover {
     pub total_bytes: u64 = 0
     pub moved: u64 = 0
     pub moved_bytes: u64 = 0
+    /// Originals that went to "Cull Trash" instead of the Trash.
+    pub aside: u64 = 0
+    pub aside_bytes: u64 = 0
     pub stuck: Vec<str> = []
     pub offline: Vec<str> = []
 }
@@ -103,6 +121,21 @@ pub struct State {
     pub to_trash: Vec<u64> = []
     pub mover: Mover = Mover {}
     pub settings_unsaved: bool = false
+    pub spots: Vec<Spot> = []
+    /// One line on the Settings screen about the last folder you tried to add.
+    pub note: str = ""
+    /// Saved choices for files that aren't loaded, such as those on a drive that isn't plugged in.
+    pub parked: str = ""
+    /// Files changed, so look for duplicates again.
+    pub recount: bool = false
+    /// Makes background answer files new, so an old answer can't be taken for a new one.
+    pub run: u64 = 0
+    pub seq: u64 = 0
+    pub copies_answer: str = ""
+    /// Files set aside in "Cull Trash", because their drive has no Trash.
+    pub aside: u64 = 0
+    pub aside_bytes: u64 = 0
+    pub aside_in: Vec<str> = []
     pub trashed: u64 = 0
     pub trashed_bytes: u64 = 0
     pub skipped: Vec<str> = []
@@ -133,6 +166,9 @@ pub enum Msg {
     CutCopies
     Pick { slot: u64 }
     Unpick { slot: u64 }
+    AddSpot
+    DropSpot { slot: u64 }
+    RetrySpot { slot: u64 }
     OpenTrash
     Recheck
     Progress
@@ -155,6 +191,7 @@ pub fn is_screenshot(name: str) -> bool {
 pub fn is_candidate(name: str) -> bool {
     if name.is_empty() || name.starts_with(".") { return false }
     let n = std.text.lower(name)
+    if n == "icon\r" || n == "thumbs.db" || n == "desktop.ini" { return false }
     !(n.ends_with(".crdownload") || n.ends_with(".download") || n.ends_with(".part"))
 }
 
@@ -200,6 +237,17 @@ pub fn State.set_dest(mut s: State, key: str, dest: str) {
     s.rules_unsaved = true
 }
 
+pub fn parent_of(path: str) -> str { std.path.parent(path) ?? "" }
+
+/// The word for where a file is, on its card.
+pub fn place_name(it: Item) -> str {
+    match it.source {
+        .Screenshots => "Screenshot"
+        .Downloads => "Download"
+        .Folder => shorten(folder_name(parent_of(it.path)), 24)
+    }
+}
+
 pub fn folder_name(dest: str) -> str { std.path.file_name(dest) ?? dest.clone() }
 
 /// True for a kept file whose type has a folder it isn't in yet.
@@ -233,9 +281,17 @@ pub fn read_rules(text: str) -> Vec<Rule> {
 }
 
 /// Copies made by a browser or Finder have longer names, so the shortest name is the likely original.
-priv fn better_keeper(a: Item, b: Item) -> bool {
+priv fn State.filed(s: State, it: Item) -> bool {
+    let d = s.dest(type_key(it))
+    !d.is_empty() && it.path.starts_with("$d/")
+}
+
+priv fn State.better_keeper(s: State, a: Item, b: Item) -> bool {
     if (a.verdict == .Cut) != (b.verdict == .Cut) { return b.verdict == .Cut }
     if (a.verdict == .Keep) != (b.verdict == .Keep) { return a.verdict == .Keep }
+    // A copy that is already in its folder beats one that still has to move there.
+    let af = s.filed(a)
+    if af != s.filed(b) { return af }
     if a.name.len() != b.name.len() { return a.name.len() < b.name.len() }
     a.mtime < b.mtime
 }
@@ -249,7 +305,7 @@ pub fn State.find_copies(s: State) -> Vec<CopyGroup> {
         let t = s.items[i].twin
         if t == 0 || s.items[i].leaving || s.items[i].gone { continue }
         if at.lookup(t) is .Some(g) {
-            if better_keeper(s.items[i], s.items[all[g].keep]) {
+            if s.better_keeper(s.items[i], s.items[all[g].keep]) {
                 let old = all[g].keep
                 all[g].extra.push(old)
                 all[g].keep = i
@@ -290,6 +346,13 @@ pub fn State.extra_bytes(s: State, gs: Vec<CopyGroup>) -> u64 {
     n
 }
 
+/// Names file `i` for someone looking at `ix`, with its folder when that differs.
+priv fn State.other_name(s: State, ix: u64, i: u64) -> str {
+    let name = shorten(s.items[i].name, 34)
+    let dir = parent_of(s.items[i].path)
+    if dir == parent_of(s.items[ix].path) { name } else { "$name in ${shorten(folder_name(dir), 22)}" }
+}
+
 /// One short line about other copies of this file, or "".
 pub fn State.copy_note(s: State, ix: u64) -> str {
     let t = s.items[ix].twin
@@ -297,14 +360,14 @@ pub fn State.copy_note(s: State, ix: u64) -> str {
     let waiting: Option<u64> = .None
     let cut = false
     for i in 0..s.items.len() {
-        if i == ix || s.items[i].twin != t { continue }
+        if i == ix || s.items[i].twin != t || (s.items[i].gone && s.items[i].verdict != .Keep) { continue }
         match s.items[i].verdict {
-            .Keep => return "Same as ${shorten(s.items[i].name, 34)}, which you kept"
+            .Keep => return "Same as ${s.other_name(ix, i)}, which you kept"
             .Cut => cut = true
             .Undecided => waiting = .Some(i)
         }
     }
-    if waiting is .Some(i) { return "Same as ${shorten(s.items[i].name, 34)}" }
+    if waiting is .Some(i) { return "Same as ${s.other_name(ix, i)}" }
     if cut { "You cut the other copy, so this is the last one" } else { "" }
 }
 
@@ -321,10 +384,10 @@ pub fn State.read_twins(mut s: State, text: str) {
 /// Paths worth comparing: only files of exactly the same size can be copies.
 pub fn State.suspects(s: State) -> str {
     let sizes: Map<u64, u64> = Map.new()
-    for it in s.items { let n = sizes.lookup(it.size) ?? 0; sizes.insert(it.size, n + 1) }
+    for it in s.items { if it.gone { continue }; let n = sizes.lookup(it.size) ?? 0; sizes.insert(it.size, n + 1) }
     let out: str = ""
     for it in s.items {
-        if it.size > 0 && (sizes.lookup(it.size) ?? 0) > 1 && !it.path.contains("\n") { out.push("${it.path}\n") }
+        if !it.gone && it.size > 0 && (sizes.lookup(it.size) ?? 0) > 1 && !it.path.contains("\n") { out.push("${it.path}\n") }
     }
     out
 }
@@ -346,6 +409,12 @@ priv fn State.list_types(mut s: State) {
     }
     rows.sort_by { a, b => if a.count == b.count { a.key.cmp(b.key) } else { b.count.cmp(a.count) } }
     s.types = move rows
+    for sp in mut s.spots { sp.count = 0 }
+    for it in s.items {
+        if it.gone || s.spots.is_empty() { continue }
+        let dir = parent_of(it.path)
+        for sp in mut s.spots { if sp.path == dir { sp.count += 1; break } }
+    }
 }
 
 /// The files to check, cuts first. Fixed when the screen opens, so tiles don't jump when clicked.
@@ -355,6 +424,7 @@ priv fn State.list_review(mut s: State) {
     let cuts: Vec<u64> = []
     let moves: Vec<u64> = []
     for i in 0..s.items.len() {
+        if s.items[i].gone { continue }
         if s.items[i].verdict == .Cut { cuts.push(i) } else if s.will_move(i) { moves.push(i) }
     }
     cuts.sort_by { a, b => if sizes[a] == sizes[b] { a.cmp(b) } else { sizes[b].cmp(sizes[a]) } }
@@ -398,6 +468,7 @@ priv fn wanted(f: Filter, s: Source) -> bool {
         .All => true
         .Screenshots => s == .Screenshots
         .Downloads => s == .Downloads
+        .Folders => s == .Folder
     }
 }
 
@@ -414,6 +485,21 @@ pub fn State.rebuild_queue(mut s: State) {
     s.pos = 0
     s.drag = 0.0
     s.flying = .None
+}
+
+/// Sorts in files that just arrived, without changing the card you are looking at.
+pub fn State.merge_queue(mut s: State) {
+    let top = s.current()
+    let flying = s.flying
+    let drag = s.drag
+    s.rebuild_queue()
+    s.flying = flying
+    let .Some(ix) = top else { return }
+    if !s.queue.contains(ix) { return }
+    let q: Vec<u64> = [ix]
+    for i in s.queue { if i != ix { q.push(i) } }
+    s.queue = move q
+    s.drag = drag
 }
 
 pub fn State.current(s: State) -> Option<u64> {
@@ -440,7 +526,7 @@ pub fn State.count(s: State, v: Verdict) -> u64 {
 
 pub fn State.cut_bytes(s: State) -> u64 {
     let n: u64 = 0
-    for it in s.items { if it.verdict == .Cut { n += it.size } }
+    for it in s.items { if it.verdict == .Cut && !it.gone { n += it.size } }
     n
 }
 
@@ -530,7 +616,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Look => if s.current() is .Some(ix) { s.jobs.push(.Look { ix }) }
         .Filter { to } => { s.filter = to; s.rebuild_queue() }
         .Review => if s.count(.Cut) + s.moves() > 0 { s.flying = .None; s.list_review(); s.screen = .Review }
-        .Folders => { s.flying = .None; s.list_types(); s.screen = .Folders }
+        .Folders => { s.flying = .None; s.note = ""; s.list_types(); s.screen = .Folders }
         .Copies => {
             s.copies = s.find_copies()
             if !s.copies.is_empty() { s.flying = .None; s.screen = .Copies }
@@ -560,6 +646,9 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Pick { slot } => if slot < s.types.len() { s.jobs.push(.Pick { slot }) }
         .Unpick { slot } => if slot < s.types.len() { let k = s.types[slot].key.clone(); s.set_dest(k, "") }
+        .AddSpot => s.jobs.push(.AddSpot)
+        .DropSpot { slot } => if slot < s.spots.len() { s.drop_spot(slot) }
+        .RetrySpot { slot } => if slot < s.spots.len() && s.spots[slot].reach != .Ready { s.spots[slot].reach = .Reading; s.spots[slot].answer = "" }
         .Back => {
             // You have read the report, so problems stop showing on the main screen.
             if s.screen == .Done && !s.mover.running() { s.mover.stuck = []; s.mover.offline = [] }
@@ -581,8 +670,14 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.trashed = 0
             s.trashed_bytes = 0
             s.skipped = []
-            if !s.mover.running() { s.mover = Mover { run: s.mover.run, seq: s.mover.seq } }
+            if !s.mover.running() {
+                s.aside = 0
+                s.aside_bytes = 0
+                s.aside_in = []
+                s.mover = Mover { run: s.mover.run, seq: s.mover.seq }
+            }
             for i in 0..s.items.len() {
+                if s.items[i].gone { continue }
                 if s.items[i].verdict == .Cut { s.to_trash.push(i) } else if s.will_move(i) {
                     let dest = s.dest(type_key(s.items[i]))
                     s.items[i].leaving = true
@@ -608,23 +703,138 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     }
 }
 
+priv fn line_of(it: Item) -> str {
+    let v = match it.verdict { .Undecided => "", .Keep => "keep", .Cut => "cut" }
+    if v.is_empty() || it.path.contains("\n") { "" } else { "$v\t${it.size}\t${it.mtime}\t${it.path}\n" }
+}
+
 /// One saved line per decision. The size and date are part of the key, so a changed file comes back.
+/// Choices for files that aren't loaded right now are saved too.
 pub fn encode(s: State) -> str {
     let out: str = ""
-    for it in s.items {
-        let v = match it.verdict { .Undecided => "", .Keep => "keep", .Cut => "cut" }
-        if !v.is_empty() && !it.gone && !it.path.contains("\n") { out.push("$v\t${it.size}\t${it.mtime}\t${it.path}\n") }
-    }
+    for it in s.items { if !it.gone { out.push(line_of(it)) } }
+    out.push(s.parked)
     out
 }
 
+/// The path in a saved line: everything after the third tab.
+priv fn saved_path(line: str) -> str {
+    let from: u64 = 0
+    for _ in 0..3u64 {
+        let at = line[from..line.len()].find("\t") catch { NotFound {} => return "" }
+        from += at + 1
+    }
+    line[from..line.len()].clone()
+}
+
+/// Gives saved choices back to their files. Lines without a file wait in `parked`.
+/// A `*` instead of the date matches any date: Cull moved that file itself.
 pub fn restore(mut s: State, saved: str) {
-    let seen: Map<str, Verdict> = Map.new()
+    let at: Map<str, u64> = Map.new()
+    for i in 0..s.items.len() { if !s.items[i].gone { at.insert(s.items[i].path.clone(), i) } }
     for line in saved.lines() {
-        if line.starts_with("keep\t") { seen.insert(line[5..line.len()].clone(), .Keep) }
-        else if line.starts_with("cut\t") { seen.insert(line[4..line.len()].clone(), .Cut) }
+        let v = if line.starts_with("keep\t") { Verdict.Keep } else if line.starts_with("cut\t") { Verdict.Cut } else { continue }
+        let path = saved_path(line)
+        if path.is_empty() { continue }
+        if at.lookup(path) is .Some(i) {
+            let key = line[(if v == .Keep { 5u64 } else { 4u64 })..line.len()].clone()
+            if key == "${s.items[i].size}\t${s.items[i].mtime}\t$path" || key == "${s.items[i].size}\t*\t$path" { s.items[i].verdict = v }
+        } else { s.parked.push("$line\n") }
     }
+}
+
+/// Drops waiting choices for files that are really gone: their folder was read and they weren't in it.
+pub fn State.forget_missing(mut s: State, read: Vec<str>, read_shots: Vec<str>) {
+    let old = std.mem.take(mut s.parked)
+    for line in old.lines() {
+        let path = saved_path(line)
+        let dir = parent_of(path)
+        if read.contains(dir) || (read_shots.contains(dir) && is_screenshot(folder_name(path))) { continue }
+        s.parked.push("$line\n")
+    }
+}
+
+/// Puts a folder on the list. Returns false when it is there already.
+pub fn State.add_spot(mut s: State, path: str) -> bool {
+    for sp in s.spots { if sp.path == path { return false } }
+    s.spots.push(Spot { path: path.clone() })
+    s.settings_unsaved = true
+    true
+}
+
+/// Takes a folder off the list. Its files leave the pile, and nothing on disk changes.
+/// Your choices wait in case you add the folder again.
+pub fn State.drop_spot(mut s: State, slot: u64) {
+    let dir = s.spots[slot].path.clone()
+    let rest: Vec<Spot> = []
+    for sp in s.spots { if sp.path != dir { rest.push(sp.clone()) } }
+    s.spots = move rest
     for it in mut s.items {
-        if seen.lookup("${it.size}\t${it.mtime}\t${it.path}") is .Some(v) { it.verdict = v }
+        // Files Cull always reads stay, and so do files on their way to a folder.
+        if !it.added || it.gone || it.leaving || parent_of(it.path) != dir { continue }
+        s.parked.push(line_of(it))
+        it.verdict = .Undecided
+        it.twin = 0
+        it.gone = true
     }
+    if s.spots.is_empty() && s.filter == .Folders { s.filter = .All }
+    s.note = ""
+    s.history = []
+    s.settings_unsaved = true
+    s.unsaved = true
+    s.merge_queue()
+    s.list_types()
+}
+
+/// Takes in the reader's answer: one word, then a line per file with size, date, inode and name.
+pub fn State.take_spot(mut s: State, slot: u64, text: str) {
+    let dir = s.spots[slot].path.clone()
+    s.spots[slot].answer = ""
+    let lines = text.lines()
+    let word = if lines.is_empty() { "" } else { lines[0].clone() }
+    s.spots[slot].reach = if word == "ready" { .Ready } else if word == "missing" { .Missing } else if word == "blocked" { .Blocked } else { .Slow }
+    if word == "ready" {
+        // The same file can be reachable twice, such as a screenshot in a Desktop you also added. Showing it twice
+        // would make it look like its own duplicate.
+        let known: Set<str> = Set.new()
+        for it in s.items { if !it.gone { let _ = known.insert(it.path.clone()); let _ = known.insert("${it.inode}\t${it.size}\t${it.mtime}\t${it.name}") } }
+        for n in 1..lines.len() {
+            let f = lines[n].split("\t")
+            if f.len() < 4 { continue }
+            let name = saved_path(lines[n])
+            let path = std.path.join(dir, name)
+            let size = std.num.parse_u64(f[0]) ?? 0
+            let mtime = std.num.parse_i64(f[1]) ?? 0
+            let inode = std.num.parse_u64(f[2]) ?? 0
+            if known.contains(path) || known.contains("$inode\t$size\t$mtime\t$name") { continue }
+            let source = if is_screenshot(name) { Source.Screenshots } else { Source.Folder }
+            s.items.push(Item { path, name, size, mtime, inode, source, added: true })
+        }
+        let waiting = std.mem.take(mut s.parked)
+        restore(mut s, waiting)
+        s.forget_missing([dir], [])
+        s.unsaved = true
+        s.recount = true
+        s.merge_queue()
+    }
+    s.list_types()
+}
+
+pub fn State.reading(s: State) -> bool {
+    for sp in s.spots { if sp.reach == .Reading { return true } }
+    false
+}
+
+pub fn encode_settings(s: State) -> str {
+    let out: str = if s.gore.off { "blood\toff\n" } else { "blood\ton\n" }
+    for sp in s.spots { out.push("scan\t${sp.path}\n") }
+    out
+}
+
+pub fn read_settings(mut s: State, text: str) {
+    for line in text.lines() {
+        if line == "blood\toff" { s.gore.off = true }
+        if line.starts_with("scan\t/") { let _ = s.add_spot(line[5..line.len()].clone()) }
+    }
+    s.settings_unsaved = false
 }

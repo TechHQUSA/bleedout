@@ -50,17 +50,21 @@ priv fn scan_dir(mut out: Vec<Item>, dir: str, only_screenshots: bool) needs { s
 /// Loose files in Downloads, plus screenshots on the Desktop. Folders and other Desktop files stay out.
 pub fn load(p: Places) -> State needs { std.sys.Fs } {
     let s = State {}
+    // Folders that could be read. Saved choices for the others wait, so nothing is forgotten.
+    let read: Vec<str> = ["${p.home}/Downloads"]
+    let read_shots: Vec<str> = ["${p.home}/Desktop"]
     scan_dir(mut s.items, "${p.home}/Downloads", false) catch {
-        std.sys.IoError { .. } => { s.problem = "Cull can't read Downloads. Allow it in System Settings > Privacy & Security > Files and Folders, then open Cull again." }
+        std.sys.IoError { .. } => { read = []; s.problem = "Cull can't read Downloads. Allow it in System Settings > Privacy & Security > Files and Folders, then open Cull again." }
     }
     scan_dir(mut s.items, "${p.home}/Desktop", true) catch {
-        std.sys.IoError { .. } => { if s.problem.is_empty() { s.problem = "Cull can't read the Desktop. Allow it in System Settings > Privacy & Security > Files and Folders, then open Cull again." } }
+        std.sys.IoError { .. } => { read_shots = []; if s.problem.is_empty() { s.problem = "Cull can't read the Desktop. Allow it in System Settings > Privacy & Security > Files and Folders, then open Cull again." } }
     }
     let extra = "${p.home}/Pictures/Screenshots"
-    if std.sys.Fs.exists(extra) ?? false { let _ = try scan_dir(mut s.items, extra, true) }
+    if std.sys.Fs.exists(extra) ?? false { if (try scan_dir(mut s.items, extra, true)).is_ok() { read_shots.push(extra) } }
     let saved = std.sys.Fs.read_text("${p.data}/decisions.tsv") ?? ""
     restore(mut s, saved)
-    s.gore.off = (std.sys.Fs.read_text("${p.data}/settings.tsv") ?? "").contains("blood\toff")
+    s.forget_missing(read, read_shots)
+    read_settings(mut s, std.sys.Fs.read_text("${p.data}/settings.tsv") ?? "")
     let rules_file = "${p.data}/folders.tsv"
     if std.sys.Fs.exists(rules_file) ?? false { s.rules = read_rules(std.sys.Fs.read_text(rules_file) ?? "") }
     else if p.real { s.rules = read_rules(DEFAULT_RULES) }
@@ -68,12 +72,58 @@ pub fn load(p: Places) -> State needs { std.sys.Fs } {
     s
 }
 
+/// Reads one folder for `Cull --scan`. The first line says how it went.
+pub fn scan_answer(dir: str) -> str needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(dir) ?? true) { return "missing\n" }
+    let found: Vec<Item> = []
+    scan_dir(mut found, dir, false) catch { std.sys.IoError { .. } => return "blocked\n" }
+    let out: str = "ready\n"
+    for it in found { if !it.name.contains("\n") { out.push("${it.size}\t${it.mtime}\t${it.inode}\t${it.name}\n") } }
+    out
+}
+
+/// `Cull --scan DIR OUT`. Returns `.None` when these arguments are not for the reader.
+pub fn scan_cli() -> Option<u8> needs { std.sys.Env, std.sys.Fs } {
+    let a = std.os.args()
+    if a.len() != 3 || a[0] != "--scan" { return .None }
+    if (try std.sys.write_text(a[2], scan_answer(a[1]))).is_ok() { .Some(0) } else { .Some(1) }
+}
+
+/// The answer appears under its final name only when it is complete. The time limit leaves room to answer a macOS question.
+const SCAN_SH: str = r#"( if /usr/bin/perl -e 'alarm 120; exec @ARGV' "$1" --scan "$2" "$3.part"; then mv "$3.part" "$3"; else echo slow > "$3.part"; mv "$3.part" "$3"; fi ) </dev/null >/dev/null 2>&1 &"#
+
+/// Reads added folders in the background, because a network folder can take seconds. Returns true when one arrived.
+/// Nothing arrives while you review or finish: a file must not join a list you have already checked.
+pub fn spot_step(p: Places, mut s: State) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !s.reading() || s.screen == .Review || s.screen == .Finishing || s.screen == .Copies { return false }
+    let changed = false
+    for i in 0..s.spots.len() {
+        if s.spots[i].reach != .Reading { continue }
+        if s.spots[i].answer.is_empty() {
+            s.spots[i].answer = next_answer(p, mut s, "scan")
+            background(["-c", SCAN_SH.clone(), "sh", p.exe.clone(), s.spots[i].path.clone(), s.spots[i].answer.clone()])
+        } else if std.sys.Fs.exists(s.spots[i].answer) ?? false {
+            let file = s.spots[i].answer.clone()
+            s.take_spot(i, std.sys.Fs.read_text(file) ?? "")
+            let _ = try std.sys.Fs.remove(file)
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn next_answer(p: Places, mut s: State, word: str) -> str {
+    if s.run == 0 { s.run = std.perf.now_ns() }
+    s.seq += 1
+    "${p.previews}/$word-${s.run}-${s.seq}.answer"
+}
+
 pub fn save(p: Places, s: State) -> bool needs { std.sys.Fs } {
     (try std.sys.write_text("${p.data}/decisions.tsv", encode(s))).is_ok()
 }
 
 pub fn save_settings(p: Places, s: State) -> bool needs { std.sys.Fs } {
-    (try std.sys.write_text("${p.data}/settings.tsv", if s.gore.off { "blood\toff\n" } else { "blood\ton\n" })).is_ok()
+    (try std.sys.write_text("${p.data}/settings.tsv", encode_settings(s))).is_ok()
 }
 
 pub fn save_rules(p: Places, s: State) -> bool needs { std.sys.Fs } {
@@ -116,19 +166,20 @@ pub fn take_preview(p: Places, it: Item, max: u32) -> Ready needs { std.sys.Fs }
 }
 
 /// Starts looking for identical files in the background. Returns false when there is nothing to compare.
-pub fn start_copy_scan(p: Places, s: State) -> bool needs { std.sys.Fs, std.sys.Process } {
+/// A newer search replaces an older one, whose answer is then ignored.
+pub fn start_copy_scan(p: Places, mut s: State) -> bool needs { std.sys.Fs, std.sys.Process } {
     let list = s.suspects()
-    if list.is_empty() || !(try std.sys.write_text("${p.previews}/copies.list", list)).is_ok() { return false }
-    let c = std.sys.command("/bin/sh")
-    c.args = ["-c", r#""$1" --copies "$2" "$3" </dev/null >/dev/null 2>&1 &"#, "sh", p.exe.clone(), "${p.previews}/copies.list", "${p.previews}/copies.done"]
-    let ran: Option<std.sys.Output> = try std.sys.Process.run(c)
-    ran is .Some(_)
+    s.copies_answer = next_answer(p, mut s, "copies")
+    if list.is_empty() || !(try std.sys.write_text("${s.copies_answer}.list", list)).is_ok() { return false }
+    background(["-c", r#"( if "$1" --copies "$2.list" "$2.part"; then mv "$2.part" "$2"; else : > "$2.none"; fi ) </dev/null >/dev/null 2>&1 &"#, "sh", p.exe.clone(), s.copies_answer.clone()])
+    true
 }
 
-/// Picks up the scan's answer. Returns true once it has arrived.
-pub fn take_copies(p: Places, mut s: State) -> bool needs { std.sys.Fs } {
-    if !(std.sys.Fs.exists("${p.previews}/copies.done") ?? false) { return false }
-    s.read_twins(std.sys.Fs.read_text("${p.previews}/copies.done") ?? "")
+/// Picks up the search's answer. Returns true once it has arrived or failed.
+pub fn take_copies(mut s: State) -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists("${s.copies_answer}.none") ?? false { return true }
+    if !(std.sys.Fs.exists(s.copies_answer) ?? false) { return false }
+    s.read_twins(std.sys.Fs.read_text(s.copies_answer) ?? "")
     true
 }
 
@@ -185,12 +236,34 @@ priv fn to_trash_now(p: Places, s: State, batch: Vec<u64>) needs { std.sys.Proce
     let _: Option<std.sys.Output> = try std.sys.Process.run(c)
 }
 
+/// Network folders have no Trash, and macOS refuses to trash files there. Cull never deletes, so it moves them to a
+/// folder named "Cull Trash" next to them. `aside` never overwrites.
+const ASIDE_FN: str = r#"aside() {
+  a="${1%/*}/Cull Trash"; n="${1##*/}"
+  mkdir -p "$a" || return
+  case "$n" in *.*) b="${n%.*}"; e=".${n##*.}";; *) b="$n"; e="";; esac
+  k=1; c="$a/$n"; while [ -e "$c" ]; do k=$((k+1)); c="$a/$b $k$e"; done
+  mv -n "$1" "$c"
+}"#
+
+const ASIDE_ALL: str = r#"for f in "$@"; do aside "$f"; done"#
+
+priv fn count_aside(mut s: State, it: Item) {
+    s.aside += 1
+    s.aside_bytes += it.size
+    let dir = parent_of(it.path)
+    if !s.aside_in.contains(dir) { s.aside_in.push(dir) }
+}
+
 /// Moves a small batch to the Trash. Each file is checked before the move and again after it.
 pub fn trash_some(p: Places, mut s: State, limit: u64) needs { std.sys.Fs, std.sys.Process } {
     let batch: Vec<u64> = []
     let rest: Vec<u64> = []
+    let load: u64 = 0
     for ix in s.to_trash {
-        if batch.len() >= limit { rest.push(ix); continue }
+        if load >= limit { rest.push(ix); continue }
+        // Added folders may be on a slow network, so fewer of those go at once.
+        load += if s.items[ix].added { 4 } else { 1 }
         if unchanged(s.items[ix]) { batch.push(ix) } else {
             s.skipped.push(s.items[ix].name.clone())
             s.items[ix].verdict = .Undecided
@@ -199,14 +272,23 @@ pub fn trash_some(p: Places, mut s: State, limit: u64) needs { std.sys.Fs, std.s
     s.to_trash = move rest
     if batch.is_empty() { return }
     to_trash_now(p, s, batch)
+    let refused: Vec<str> = []
+    for ix in batch { if s.items[ix].added && (std.sys.Fs.exists(s.items[ix].path) ?? false) { refused.push(s.items[ix].path.clone()) } }
+    if !refused.is_empty() {
+        let args: Vec<str> = ["-c", "$ASIDE_FN\n$ASIDE_ALL", "sh"]
+        for r in refused { args.push(r.clone()) }
+        background(args)
+    }
     for ix in batch {
         if std.sys.Fs.exists(s.items[ix].path) ?? true {
             s.skipped.push(s.items[ix].name.clone())
             s.items[ix].verdict = .Undecided
         } else {
             s.items[ix].gone = true
-            s.trashed += 1
-            s.trashed_bytes += s.items[ix].size
+            if refused.contains(s.items[ix].path) { count_aside(mut s, s.items[ix].clone()) } else {
+                s.trashed += 1
+                s.trashed_bytes += s.items[ix].size
+            }
         }
     }
 }
@@ -231,7 +313,7 @@ same_there() {
 }
 (
 if [ ! -d "$d" ] || [ ! -w "$d" ]; then say offline; exit; fi
-if same_there; then say ok; exit; fi
+if same_there; then say "ok $c"; exit; fi
 t="$d/.cull-$id.partial"; r=failed
 if cp "$x" "$s" "$t" && cmp -s "$s" "$t"; then
   touch -r "$s" "$t"
@@ -240,10 +322,10 @@ if cp "$x" "$s" "$t" && cmp -s "$s" "$t"; then
   elif mv -n "$t" "$c" && [ ! -e "$t" ] && [ -f "$c" ]; then r=ok; fi
   rmdir "$lk"
 fi
-rm -f "$t"; say "$r"
+rm -f "$t"; say "$r $c"
 ) </dev/null >/dev/null 2>&1 &"#
 
-const TRASH_SH: str = r#"( "$2" "$1"; printf 'done\n' > "$3.tmp" && mv "$3.tmp" "$3" ) </dev/null >/dev/null 2>&1 &"#
+const TRASH_SH: str = r#"( "$2" "$1"; w=done; if [ -e "$1" ] && [ "$4" = added ]; then aside "$1"; w=aside; fi; echo $w > "$3.tmp" && mv "$3.tmp" "$3" ) </dev/null >/dev/null 2>&1 &"#
 
 priv fn background(args: Vec<str>) needs { std.sys.Process } {
     let c = std.sys.command("/bin/sh")
@@ -257,7 +339,15 @@ priv fn stay(mut s: State, m: Move) {
     for it in mut s.items { if it.path == m.item.path { it.leaving = false } }
 }
 
-priv fn left_home(mut s: State, m: Move) {
+/// True for a folder whose files Cull will read again next time.
+priv fn State.reads(s: State, p: Places, dir: str) -> bool {
+    for sp in s.spots { if sp.path == dir { return true } }
+    dir == "${p.home}/Downloads" || dir == "${p.home}/Desktop" || dir == "${p.home}/Pictures/Screenshots"
+}
+
+priv fn left_home(p: Places, mut s: State, m: Move, landed: str) {
+    // You kept this file, so don't ask about it again from its new folder.
+    if s.reads(p, m.dest) && !landed.is_empty() { s.parked.push("keep\t${m.item.size}\t*\t$landed\n") }
     s.mover.moved += 1
     s.mover.moved_bytes += m.item.size
     for it in mut s.items { if it.path == m.item.path { it.leaving = false; it.gone = true } }
@@ -277,11 +367,18 @@ pub fn move_step(p: Places, mut s: State) -> bool needs { std.sys.Fs, std.sys.Pr
         changed = true
         let _ = try std.sys.Fs.remove(lane.status)
         if lane.trashing {
-            if std.sys.Fs.exists(lane.job.item.path) ?? true { stay(mut s, lane.job) } else { left_home(mut s, lane.job) }
+            if std.sys.Fs.exists(lane.job.item.path) ?? true { stay(mut s, lane.job) } else {
+                if said.starts_with("aside") {
+                    count_aside(mut s, lane.job.item)
+                    s.mover.aside += 1
+                    s.mover.aside_bytes += lane.job.item.size
+                }
+                left_home(p, mut s, lane.job, lane.landed)
+            }
         } else if said.starts_with("ok") && unchanged(lane.job.item) {
             // The copy is proven good, so the original can go to the Trash.
-            background(["-c", TRASH_SH.clone(), "sh", lane.job.item.path.clone(), p.trash.clone(), lane.status.clone()])
-            still.push(Lane { job: lane.job.clone(), status: lane.status.clone(), trashing: true })
+            background(["-c", "$ASIDE_FN\n$TRASH_SH", "sh", lane.job.item.path.clone(), p.trash.clone(), lane.status.clone(), if lane.job.item.added { "added" } else { "" }])
+            still.push(Lane { job: lane.job.clone(), status: lane.status.clone(), trashing: true, landed: if said.len() > 4 { said[3..said.len() - 1].clone() } else { "" } })
         } else {
             stay(mut s, lane.job)
             if said.starts_with("offline") && !s.mover.offline.contains(lane.job.dest) {
@@ -355,6 +452,27 @@ pub fn pick_folder(mut s: State, slot: u64) needs { ui.desktop.Host } {
         if f.len() > 1 && f.ends_with("/") { f = f[0..f.len() - 1].clone() }
         s.set_dest(key, f)
     }
+}
+
+/// Adds one folder, unless Cull reads it already. Links are followed first, so one folder can't be added twice.
+pub fn add_folder(p: Places, mut s: State, chosen: str) needs { std.sys.Fs } {
+    let path = std.sys.Fs.resolve(chosen) ?? chosen.clone()
+    if path.len() > 1 && path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    let downloads = "${p.home}/Downloads"
+    if path == (std.sys.Fs.resolve(downloads) ?? downloads.clone()) || !path.starts_with("/") || path.contains("\n") {
+        s.note = if path.contains("\n") { "Cull can't use a folder with a line break in its name." } else { "Downloads is always included." }
+        return
+    }
+    if !s.add_spot(path) { s.note = "${shorten(folder_name(path), 40)} is already on the list." }
+}
+
+pub fn pick_spots(p: Places, mut s: State) needs { ui.desktop.Host, std.sys.Fs } {
+    s.note = ""
+    let got = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+        title: .Some("Choose folders to scan"), prompt: .Some("Add")
+        can_choose_files: false, can_choose_directories: true, allows_multiple: true
+    }) catch { _ => return }
+    if got is .Some(list) { for f in list { add_folder(p, mut s, f) } }
 }
 
 /// The macOS Reduce Motion setting. The toolkit doesn't report it on the Mac, so this asks macOS.

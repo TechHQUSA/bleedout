@@ -23,13 +23,14 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
     provide { ui.WindowHost, std.sys.Host, ui.desktop.Host.Live, ui.desktop.DesktopSys } {
         if cull.mesh.cli() is .Some(code) { return code }
         if cull.copies_cli() is .Some(code) { return code }
+        if cull.scan_cli() is .Some(code) { return code }
         let .Some(dir) = std.sys.Env.var("CULL_HOME") else {
             std.sys.Stdio.eprintln("Set CULL_HOME to a test folder first")
             return 1
         }
         let p = cull.places() catch { std.sys.IoError { .. } => return 1 }
         let s = cull.load(p)
-        s.looking_for_copies = cull.start_copy_scan(p, s)
+        s.looking_for_copies = cull.start_copy_scan(p, mut s)
         let l = cull.Loader {}
         let r = ui.app.Runner.open<ui.app.Main, cull.Msg>()
         defer r.close()

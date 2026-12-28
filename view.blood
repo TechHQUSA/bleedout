@@ -67,7 +67,7 @@ priv fn card(s: State, ix: u64, live: bool, w: f32, h: f32, mut v: ui.View<Msg>)
             }
             v.col("facts", ui.Box { gap: 4.0, pad: ui.Insets.xy(18.0, 14.0) }) { mut v =>
                 v.text("name", shorten(it.name, (w / 9.0).to_u64()), v.style(type_style(15.0, ui.FACE_SEMIBOLD, TEXT)))
-                let place = if it.source == .Screenshots { "Screenshot" } else { "Download" }
+                let place = place_name(it)
                 v.text("meta", if dest.is_empty() { "${human(it.size)}   $place   ${day(it.mtime)}" } else { "${human(it.size)}   $place   ${day(it.mtime)}   Keep moves it to ${folder_name(dest)}" }, v.style(type_style(13.0, ui.FACE_REGULAR, SOFT)))
                 let note = s.copy_note(ix)
                 if !note.is_empty() { v.text("copy", note, v.style(type_style(13.0, ui.FACE_MEDIUM, BONE))) }
@@ -127,9 +127,10 @@ priv fn draw_swipe(s: State, mut v: ui.View<Msg>) {
             if extra > 0 { v.button_styled("copies", if extra == 1 { "1 duplicate" } else { "$extra duplicates" }, v.style(button_style(LINE, LINE_HI)), .Copies) }
         }
         v.row("filters", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
-            filter_button(mut v, s, "all", "Everything", .All)
+            filter_button(mut v, s, "all", "All", .All)
             filter_button(mut v, s, "shots", "Screenshots", .Screenshots)
             filter_button(mut v, s, "downs", "Downloads", .Downloads)
+            if !s.spots.is_empty() { filter_button(mut v, s, "added", "Folders", .Folders) }
         }
         v.row("end", ui.Box { align: .Center, justify: .End, gap: 8.0 }) { mut v =>
             v.button_styled("folders", "Settings", v.style(button_style(LINE, LINE_HI)), .Folders)
@@ -148,9 +149,12 @@ priv fn draw_swipe(s: State, mut v: ui.View<Msg>) {
                 else if pending > 0 {
                     message(mut v, "That's the whole pile", "Check ${files(pending)}, then finish.")
                     v.button_styled("go", "Review ${files(pending)}", v.style(button_style(BONE, BONE_HI)), .Review)
+                } else if s.reading() {
+                    message(mut v, "Reading your folders", "Network folders can take a few seconds.")
                 } else {
                     message(mut v, "Nothing left to sort", "New downloads and screenshots will show up the next time you open Cull.")
                     if s.count(.Keep) > 0 { v.button_styled("again", "Go through kept files again", v.style(button_style(LINE, LINE_HI)), .Recheck) }
+                    v.button_styled("add", "Scan another folder", v.style(button_style(LINE, LINE_HI)), .AddSpot)
                 }
             }
         }
@@ -193,7 +197,7 @@ priv fn tile(s: State, ix: u64, mut v: ui.View<Msg>) {
             face_of(s, s.thumbs, ix, TILE - 20.0, 104.0, 64.0, mut v)
         }
         v.text("name", shorten(it.name, 21), v.style(type_style(12.0, ui.FACE_MEDIUM, TEXT)))
-        v.text("size", human(it.size), v.style(type_style(12.0, ui.FACE_REGULAR, SOFT)))
+        v.text("size", if it.added { "${human(it.size)}, ${shorten(folder_name(parent_of(it.path)), 11)}" } else { human(it.size) }, v.style(type_style(12.0, ui.FACE_REGULAR, SOFT)))
         let dest = s.dest(type_key(it))
         let fate = if cut { "To Trash" } else if s.will_move(ix) { "To ${shorten(folder_name(dest), 16)}" } else { "Stays put" }
         v.text("state", fate, v.style(type_style(12.0, ui.FACE_MEDIUM, if cut { RED_TEXT } else { BONE })))
@@ -260,7 +264,8 @@ priv fn copy_line(s: State, group: u64, ix: u64, keep: bool, max: u64, mut v: ui
         // Takes all the free width, so the buttons line up at the right edge.
         v.row("file", ui.Box { w: .Fill, align: .Center, gap: 12.0 }) { mut v =>
             v.text("n", shorten(s.items[ix].name, max), v.style(ui.Style { opacity: fade, ..type_style(13.0, ui.FACE_MEDIUM, TEXT) }))
-            v.text("d", day(s.items[ix].mtime), v.style(type_style(12.0, ui.FACE_REGULAR, SOFT)))
+            // Copies often share a name, so the folder tells them apart.
+            v.text("d", "${day(s.items[ix].mtime)}   ${shorten(folder_name(parent_of(s.items[ix].path)), 20)}", v.style(type_style(12.0, ui.FACE_REGULAR, SOFT)))
         }
         v.row("acts", ui.Box { w: .Fixed { pt: 168.0 }, align: .Center, justify: .End, gap: 6.0 }) { mut v =>
             if !keep {
@@ -289,7 +294,7 @@ priv fn draw_copies(s: State, mut v: ui.View<Msg>) {
             if n > 0 { v.button_styled("cut", if n == 1 { "Cut the last copy" } else { "Cut all $n" }, v.style(button_style(RED, RED_HI)), .CutCopies) }
         }
     }
-    let wide = ((v.width() - 600.0) / 7.8).to_u64()
+    let wide = ((v.width() - 740.0) / 7.8).to_u64()
     v.scroll("groups", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.xy(22.0, 8.0) }) { mut v =>
         for g in 0..s.copies.len() {
             let keep = s.copies[g].keep
@@ -312,24 +317,61 @@ priv fn draw_copies(s: State, mut v: ui.View<Msg>) {
     v.key(.Escape, ui.Mods {}, .Back)
 }
 
+priv fn section(mut v: ui.View<Msg>, key: str, title: str, body: str) {
+    v.col(key, ui.Box { gap: 3.0, pad: ui.Insets { left: 0.0, top: 14.0, right: 0.0, bottom: 4.0 } }) { mut v =>
+        v.text("t", title, v.style(type_style(15.0, ui.FACE_SEMIBOLD, TEXT)))
+        v.text("b", body, v.style(type_style(12.0, ui.FACE_REGULAR, SOFT)))
+    }
+}
+
+/// The folders Cull reads: the fixed ones first, then yours.
+priv fn draw_spots(s: State, wide: u64, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(rgb(CARD)), radius: 10.0, pad: ui.Insets.xy(16.0, 10.0) })
+    let line = ui.Box { h: .Fixed { pt: 60.0 }, align: .Center, gap: 12.0, style: st }
+    v.row("spots-head", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        section(mut v, "scan", "Folders to scan", if s.note.is_empty() { "Cull shows the loose files in each folder. Folders inside are left alone." } else { s.note.clone() })
+        v.button_styled("add", "Add folder", v.style(button_style(BONE, BONE_HI)), .AddSpot)
+    }
+    v.row("fixed", line) { mut v =>
+        v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+            v.text("k", "Downloads and screenshots", v.style(type_style(14.0, ui.FACE_SEMIBOLD, TEXT)))
+            v.text("n", "Always included", v.style(type_style(12.0, ui.FACE_REGULAR, SOFT)))
+        }
+    }
+    for i in 0..s.spots.len() {
+        let sp = s.spots[i]
+        let word = match sp.reach {
+            .Reading => "Reading"
+            .Ready => files(sp.count)
+            .Missing => "Not connected"
+            .Blocked => "macOS blocked it"
+            .Slow => "No answer"
+        }
+        let bad = sp.reach == .Missing || sp.reach == .Blocked || sp.reach == .Slow
+        v.row("spot$i", line) { mut v =>
+            v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                v.text("k", shorten(folder_name(sp.path), wide), v.style(type_style(14.0, ui.FACE_SEMIBOLD, TEXT)))
+                v.text("n", shorten(sp.path, wide), v.style(type_style(12.0, ui.FACE_REGULAR, SOFT)))
+            }
+            v.text("s", word, v.style(type_style(13.0, ui.FACE_MEDIUM, if bad { RED_TEXT } else { SOFT })))
+            if bad { v.button_styled("again", "Try again", v.style(button_style(LINE, LINE_HI)), .RetrySpot { slot: i }) }
+            v.button_styled("drop", "Remove", v.style(button_style(LINE, LINE_HI)), .DropSpot { slot: i })
+        }
+    }
+}
+
 priv fn draw_folders(s: State, mut v: ui.View<Msg>) {
     v.row("top", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 22.0, top: 4.0, right: 22.0, bottom: 14.0 } }) { mut v =>
         v.col("words", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
             v.text("h", "Settings", v.style(type_style(18.0, ui.FACE_SEMIBOLD, TEXT)))
-            v.text("p", "Files you keep move to the folder for their type when you finish.", v.style(type_style(13.0, ui.FACE_REGULAR, SOFT)))
+            v.text("p", "Choose where Cull looks, and where the files you keep go.", v.style(type_style(13.0, ui.FACE_REGULAR, SOFT)))
         }
         v.button_styled("back", "Done", v.style(button_style(BONE, BONE_HI)), .Back)
     }
     let wide = ((v.width() - 460.0) / 7.5).to_u64()
     v.scroll("types", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(22.0, 8.0) }) { mut v =>
-        let card_st = v.style(ui.Style { bg: .Some(rgb(CARD)), radius: 10.0, pad: ui.Insets.xy(16.0, 10.0) })
-        v.row("blood", ui.Box { h: .Fixed { pt: 60.0 }, align: .Center, gap: 12.0, style: card_st }) { mut v =>
-            v.col("words", ui.Box { gap: 3.0 }) { mut v =>
-                v.text("k", "Blood effects", v.style(type_style(14.0, ui.FACE_SEMIBOLD, TEXT)))
-                v.text("n", if s.gore.off { "Off. No drips and no splashes." } else { "Drips along the top and a splash when you cut." }, v.style(type_style(12.0, ui.FACE_REGULAR, SOFT)))
-            }
-            v.button_styled("switch", if s.gore.off { "Turn on" } else { "Turn off" }, v.style(button_style(LINE, LINE_HI)), .Blood { on: s.gore.off })
-        }
+        draw_spots(s, wide, mut v)
+        section(mut v, "kept", "Where kept files go", "Files you keep move to the folder for their type when you finish.")
         for i in 0..s.types.len() {
             let t = s.types[i]
             let dest = s.dest(t.key)
@@ -346,8 +388,23 @@ priv fn draw_folders(s: State, mut v: ui.View<Msg>) {
                 v.button_styled("pick", if dest.is_empty() { "Choose folder" } else { "Change" }, v.style(button_style(LINE, LINE_HI)), .Pick { slot: i })
             }
         }
+        section(mut v, "look", "Appearance", "How Cull looks.")
+        let card_st = v.style(ui.Style { bg: .Some(rgb(CARD)), radius: 10.0, pad: ui.Insets.xy(16.0, 10.0) })
+        v.row("blood", ui.Box { h: .Fixed { pt: 60.0 }, align: .Center, gap: 12.0, style: card_st }) { mut v =>
+            v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                v.text("k", "Blood effects", v.style(type_style(14.0, ui.FACE_SEMIBOLD, TEXT)))
+                v.text("n", if s.gore.off { "Off. No drips and no splashes." } else { "Drips along the top and a splash when you cut." }, v.style(type_style(12.0, ui.FACE_REGULAR, SOFT)))
+            }
+            v.button_styled("switch", if s.gore.off { "Turn on" } else { "Turn off" }, v.style(button_style(LINE, LINE_HI)), .Blood { on: s.gore.off })
+        }
     }
     v.key(.Escape, ui.Mods {}, .Back)
+}
+
+priv fn folder_names(paths: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in paths { out.push(folder_name(p)) }
+    out
 }
 
 priv fn names_of(list: Vec<str>) -> str {
@@ -366,11 +423,11 @@ priv fn draw_done(s: State, mut v: ui.View<Msg>) {
         }
         let m = s.mover
         let where = if m.moved == 1 { "its folder" } else { "their folders" }
-        let title = if s.trashed > 0 { "${files(s.trashed)} moved to the Trash" }
+        let title = if s.trashed == 0 && s.aside > m.aside { "${files(s.aside - m.aside)} moved to Cull Trash" } else if s.trashed > 0 { "${files(s.trashed)} moved to the Trash" }
             else if m.running() { "Moving your files" }
             else if m.moved > 0 { "${files(m.moved)} moved to $where" } else { "Nothing was moved" }
-        let freed = s.trashed_bytes + m.moved_bytes
-        message(mut v, title, if freed > 0 { "Empty the Trash to get ${human(freed)} back." } else if m.running() { "The originals stay here until each copy is checked." } else { "Nothing left this Mac." })
+        let freed = s.trashed_bytes + m.moved_bytes - m.aside_bytes
+        message(mut v, title, if freed > 0 { "Empty the Trash to get ${human(freed)} back." } else if m.running() { "The originals stay here until each copy is checked." } else if s.aside > 0 { "Nothing was deleted." } else { "Nothing left this Mac." })
         if m.running() {
             let done = m.moved + m.stuck.len()
             let part = if m.total_bytes == 0 { 0.0f32 } else { ui.clamp01(m.moved_bytes.to_f32() / m.total_bytes.to_f32()) }
@@ -380,6 +437,9 @@ priv fn draw_done(s: State, mut v: ui.View<Msg>) {
             v.text("moving", "Copying kept files: $done of ${m.total}, ${human(m.moved_bytes)} of ${human(m.total_bytes)}. You can keep sorting while this runs.", small)
         } else if m.moved > 0 && s.trashed > 0 {
             v.text("moved", "${files(m.moved)} moved to $where.", small)
+        }
+        if s.aside > 0 {
+            v.text("aside", "${files(s.aside)} went to a folder named Cull Trash in ${names_of(folder_names(s.aside_in))}, because that drive has no Trash. Delete that folder to free ${human(s.aside_bytes)}.", small)
         }
         for i in 0..m.offline.len() {
             v.text("off$i", "${folder_name(m.offline[i])} isn't connected. Open it in Finder, then finish again.", small)
