@@ -81,12 +81,12 @@ priv fn ease(t: f32) -> f32 { let k = ui.clamp01(t); k * k * (3.0 - 2.0 * k) }
 
 /// A hanging drop: round at the bottom, drawn out to a thin neck, with a wet glint.
 priv fn drop_shape(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, stretch: f32) {
-    // Fills the gaps between the circles when the drop is stretched.
-    c.line(pt(x, y - r * 2.4 * stretch), pt(x, y), ink(RED, r * 0.62))
-    c.line(pt(x, y - r * 1.4 * stretch), pt(x, y), ink(RED, r * 1.15))
-    for k in 0..4u64 {
-        let up = 1.0 - k.to_f32() / 4.0
-        dot(mut c, x, y - r * 2.5 * up * stretch, r * (0.30 + 0.70 * (1.0 - up) * (1.0 + 0.35 * up)), RED)
+    // Short lines that grow thicker, so a stretched drop still has a smooth outline.
+    let long = r * 2.6 * stretch
+    for k in 0..6u64 {
+        let a = k.to_f32() / 6.0
+        let b = (k.to_f32() + 1.0) / 6.0
+        c.line(pt(x, y - long * (1.0 - a)), pt(x, y - long * (1.0 - b)), ink(RED, r * 2.0 * (0.16 + 0.76 * b * b)))
     }
     dot(mut c, x, y, r, RED)
     dot(mut c, x - r * 0.34, y - r * 0.12, r * 0.24, WET)
@@ -318,7 +318,7 @@ priv fn paint_jar(g: Gore, part: f32, mut c: ui.canvas.Ctx) {
         let low = std.num.max<f32>(0.0, y - (floor - 14.0))
         let half = 40.0 - low * low * 0.09
         c.line(pt(60.0 - half, y), pt(60.0 + half, y), ink(if y > floor - 12.0 { DARK } else { RED }, 7.0))
-        y -= 4.5
+        y -= 1.8
     }
     let sway = 2.2 * std.f32.sin(g.flow * 1.6)
     c.quad_bezier(pt(20.0, top + 4.0), pt(40.0, top + 4.0 + sway * 2.0), pt(60.0, top + 4.0), ink(RED, 7.0))
@@ -329,21 +329,26 @@ priv fn paint_jar(g: Gore, part: f32, mut c: ui.canvas.Ctx) {
     let p = turn - turn.to_u64().to_f32()
     if p < 0.5 {
         let fall = p / 0.5
-        let at = 4.0 + (top - 4.0) * fall * fall
-        drop_shape(mut c, 60.0, at, 2.8, 1.0 + fall * 0.6)
+        // It starts below the lid.
+        let at = 32.0 + (top - 32.0) * fall * fall
+        if top > 40.0 { drop_shape(mut c, 60.0, at, 2.8 * ui.clamp01(fall * 6.0), 0.4 + fall * 1.2) }
     } else if p < 0.75 {
         let k = (p - 0.5) / 0.25
         c.quad_bezier(pt(60.0 - 16.0 * k, top + 1.5), pt(60.0, top - 5.0 * (1.0 - k)), pt(60.0 + 16.0 * k, top + 1.5), ink(RED, 2.4 * (1.0 - k)))
     }
     // The glass.
     let glass = ink(BONE, 2.2)
-    c.line(pt(14.0, 36.0), pt(14.0, floor - 12.0), glass)
-    c.line(pt(106.0, 36.0), pt(106.0, floor - 12.0), glass)
+    c.line(pt(14.0, 38.0), pt(14.0, floor - 12.0), glass)
+    c.line(pt(106.0, 38.0), pt(106.0, floor - 12.0), glass)
     c.quad_bezier(pt(14.0, floor - 12.0), pt(14.0, floor + 1.0), pt(28.0, floor + 1.0), glass)
     c.quad_bezier(pt(106.0, floor - 12.0), pt(106.0, floor + 1.0), pt(92.0, floor + 1.0), glass)
     c.line(pt(28.0, floor + 1.0), pt(92.0, floor + 1.0), glass)
-    c.quad_bezier(pt(14.0, 36.0), pt(14.0, 26.0), pt(24.0, 24.0), glass)
-    c.quad_bezier(pt(106.0, 36.0), pt(106.0, 26.0), pt(96.0, 24.0), glass)
-    c.line(pt(22.0, 18.0), pt(98.0, 18.0), ink(BONE, 5.0))
+    // Shoulders, a short neck, and a lid with a rim.
+    c.quad_bezier(pt(14.0, 38.0), pt(14.0, 27.0), pt(25.0, 25.0), glass)
+    c.quad_bezier(pt(106.0, 38.0), pt(106.0, 27.0), pt(95.0, 25.0), glass)
+    c.line(pt(25.0, 25.0), pt(25.0, 18.0), glass)
+    c.line(pt(95.0, 25.0), pt(95.0, 18.0), glass)
+    c.line(pt(24.0, 12.0), pt(96.0, 12.0), ink(BONE, 9.0))
+    c.line(pt(24.0, 17.0), pt(96.0, 17.0), ink(SOFT, 2.0))
     c.line(pt(23.0, 44.0), pt(23.0, 96.0), ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.from_rgb(BONE_HI, 0.22), caps: ui.CAP_ROUND })
 }

@@ -85,7 +85,7 @@ priv fn easy_state() -> State {
 test "the zip and its files are never both offered for cutting" {
     let s = easy_state()
     assert s.easy.len() == 3 && s.find_easy_cuts() == [3, 0]
-    assert s.easy_note(0) == "Unpacked already. All 2 files are in a" && s.easy_note(3) == "You have Blender installed"
+    assert s.easy_note(0) == "Unpacked already. Both files are in a" && s.easy_note(3) == "You have Blender installed"
     // One of its files is cut, so the zip is worth keeping.
     s.items[2].verdict = .Cut
     assert s.find_easy_cuts() == [3]

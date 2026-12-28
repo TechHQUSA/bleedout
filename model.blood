@@ -1373,9 +1373,9 @@ pub fn State.snippet(s: State, ix: u64) -> str {
     for w in std.text.lower(s.find.value).split(" ") {
         if w.is_empty() { continue }
         let at = seen.find(w) catch { NotFound {} => continue }
-        let from = if at > 12 { at - 12 } else { 0 }
+        let from = if at > 6 { at - 6 } else { 0 }
         while !seen.is_char_boundary(from) { from -= 1 }
-        let to = std.num.min<u64>(seen.len(), from + 40)
+        let to = std.num.min<u64>(seen.len(), from + 22)
         while !seen.is_char_boundary(to) { to += 1 }
         return "${if from > 0 { "…" } else { "" }}${seen[from..to]}${if to < seen.len() { "…" } else { "" }}"
     }

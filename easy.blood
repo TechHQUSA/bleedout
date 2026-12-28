@@ -215,7 +215,7 @@ pub fn State.easy_note(s: State, ix: u64) -> str {
     for e in s.easy {
         if e.path != s.items[ix].path { continue }
         return match e.why {
-            .Unpacked => "Unpacked already. ${if e.parts.len() == 1 { "Its file is" } else { "All ${e.parts.len()} files are" }} in ${shorten(e.with, 30)}"
+            .Unpacked => "Unpacked already. ${if e.parts.len() == 1 { "Its file is" } else if e.parts.len() == 2 { "Both files are" } else { "All ${e.parts.len()} files are" }} in ${shorten(e.with, 30)}"
             .Installed => "You have ${shorten(e.with, 30)} installed"
             .Unfinished => "This download stopped on ${std.time.format_date(std.time.utc(std.time.Timestamp { ns: s.items[ix].mtime }).date)} and never finished"
         }

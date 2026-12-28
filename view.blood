@@ -510,11 +510,11 @@ priv fn hit(s: State, ix: u64, mut v: ui.View<Msg>) {
     let it = s.items[ix]
     let cut = it.verdict == .Cut
     let st = v.style(ui.Style { bg: .Some(rgb(if cut { WOUND } else { CARD })), radius: 10.0, border_w: 2.0, border: .Some(rgb(if cut { RED } else { LINE })), pad: ui.Insets.all(10.0) })
-    v.col("h$ix", ui.Box { w: .Fixed { pt: SHOT }, h: .Fixed { pt: 224.0 }, gap: 4.0, style: st }) { mut v =>
+    v.col("h$ix", ui.Box { w: .Fixed { pt: SHOT }, h: .Fixed { pt: 212.0 }, gap: 4.0, style: st }) { mut v =>
         v.col("face", ui.Box { h: .Fixed { pt: 110.0 }, align: .Center, justify: .Center }) { mut v => face_of(s, s.thumbs, ix, SHOT - 20.0, 110.0, 64.0, mut v) }
         v.text("name", shorten(it.name, 22), v.style(type_style(12.0, ui.FACE_MEDIUM, TEXT)))
         let near = s.snippet(ix)
-        v.text("near", shorten(if near.is_empty() { "${human(it.size)}, ${folder_name(parent_of(it.path))}" } else { near }, 24), v.style(type_style(12.0, ui.FACE_REGULAR, if near.is_empty() { SOFT } else { BONE })))
+        v.text("near", if near.is_empty() { shorten("${human(it.size)}, ${folder_name(parent_of(it.path))}", 24) } else { near }, v.style(type_style(12.0, ui.FACE_REGULAR, if near.is_empty() { SOFT } else { BONE })))
         v.row("acts", ui.Box { h: .Fixed { pt: 34.0 }, align: .End, gap: 6.0 }) { mut v =>
             v.button_styled("look", "Look", v.style(small_button(LINE, LINE_HI)), .LookAt { ix })
             if cut { v.button_styled("cut", "✓ Cut, undo", v.style(small_button(LINE, LINE_HI)), .MarkHit { ix }) }
