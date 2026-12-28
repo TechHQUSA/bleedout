@@ -733,6 +733,25 @@ pub fn human(bytes: u64) -> str {
     "$bytes bytes"
 }
 
+/// The words on a button that cuts everything not cut yet. `one` is for a list with a single file in it.
+pub fn cut_label(left: u64, all: u64, one: str) -> str {
+    if left < all { return if left == 1 { "Cut the other one" } else { "Cut the other $left" } }
+    if all == 1 { one.clone() } else { "Cut all $all" }
+}
+
+/// Titles of the quick lists. Once some rows are done they say how many are left out of all the rows you see.
+pub fn easy_title(left: u64, all: u64, size: str) -> str {
+    if left == 0 { "All done, $size marked" } else if left < all { "$left of $all left to cut" } else { "${files(all)} you probably don't need" }
+}
+pub fn copies_title(left: u64, all: u64, size: str) -> str {
+    if left == 0 { "All done, $size marked" } else if left < all { "$left of $all extra copies left to cut" }
+    else { "${if all == 1 { "1 extra copy" } else { "$all extra copies" }}, $size" }
+}
+pub fn alike_title(left: u64, all: u64) -> str {
+    if left == 0 { "All sets done" } else if left < all { "$left of $all sets left to sort" }
+    else if all == 1 { "1 set of similar photos" } else { "$all sets of similar photos" }
+}
+
 pub fn files(n: u64) -> str { if n == 1 { "1 file" } else { "$n files" } }
 
 /// Shortens a long name in the middle, so the start and the extension stay readable.

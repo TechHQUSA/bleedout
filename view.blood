@@ -405,16 +405,13 @@ priv fn draw_copies(s: State, mut v: ui.View<Msg>) {
     let all = extra_count(s.copies)
     v.row("top", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 22.0, top: 4.0, right: 22.0, bottom: 14.0 } }) { mut v =>
         v.col("words", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
-            let title = if n == 0 { "All done, ${human(s.extra_bytes(s.copies))} marked" }
-                else if n < all { "${all - n} of $all extra copies marked" }
-                else { "${if n == 1 { "1 extra copy" } else { "$n extra copies" }}, ${human(s.extra_bytes(s.copies))}" }
-            v.text("h", title, v.style(type_style(18.0, ui.FACE_SEMIBOLD, TEXT)))
+            v.text("h", copies_title(n, all, human(s.extra_bytes(s.copies))), v.style(type_style(18.0, ui.FACE_SEMIBOLD, TEXT)))
             v.text("p", if n < all { "Marked files go to the Trash after you review them." } else { "The files in each group are identical." }, v.style(type_style(13.0, ui.FACE_REGULAR, SOFT)))
         }
         v.row("acts", ui.Box { w: .Hug, gap: 10.0 }) { mut v =>
             v.button_styled("back", "Back", v.style(button_style(LINE, LINE_HI)), .Back)
             if n < all { v.button_styled("review", "Review ${files(s.count(.Cut) + s.moves())}", v.style(if n == 0 { button_style(RED, RED_HI) } else { button_style(LINE, LINE_HI) }), .Review) }
-            if n > 0 { v.button_styled("cut", if n == 1 { "Cut the extra copy" } else { "Cut all $n" }, v.style(button_style(RED, RED_HI)), .CutCopies) }
+            if n > 0 { v.button_styled("cut", cut_label(n, all, "Cut the extra copy"), v.style(button_style(RED, RED_HI)), .CutCopies) }
         }
     }
     tabs(s, mut v)
@@ -468,13 +465,13 @@ priv fn draw_easy(s: State, mut v: ui.View<Msg>) {
     let cuts = s.count(.Cut) + s.moves()
     v.row("top", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 22.0, top: 4.0, right: 22.0, bottom: 14.0 } }) { mut v =>
         v.col("words", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
-            v.text("h", if left == 0 { "All done, ${human(bytes)} marked" } else { "${files(left)} you probably don't need" }, v.style(type_style(18.0, ui.FACE_SEMIBOLD, TEXT)))
+            v.text("h", easy_title(left, s.easy_rows.len(), human(bytes)), v.style(type_style(18.0, ui.FACE_SEMIBOLD, TEXT)))
             v.text("p", "Marked files go to the Trash after you review them.", v.style(type_style(13.0, ui.FACE_REGULAR, SOFT)))
         }
         v.row("acts", ui.Box { w: .Hug, gap: 10.0 }) { mut v =>
             v.button_styled("back", "Back", v.style(button_style(LINE, LINE_HI)), .Back)
             if cuts > 0 { v.button_styled("review", "Review ${files(cuts)}", v.style(if left == 0 { button_style(RED, RED_HI) } else { button_style(LINE, LINE_HI) }), .Review) }
-            if left > 0 { v.button_styled("cut", if left == 1 { "Cut it" } else { "Cut all $left" }, v.style(button_style(RED, RED_HI)), .CutEasy) }
+            if left > 0 { v.button_styled("cut", cut_label(left, s.easy_rows.len(), "Cut it"), v.style(button_style(RED, RED_HI)), .CutEasy) }
         }
     }
     tabs(s, mut v)
@@ -576,7 +573,7 @@ priv fn draw_alike(s: State, mut v: ui.View<Msg>) {
     let cuts = s.count(.Cut) + s.moves()
     v.row("top", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 22.0, top: 4.0, right: 22.0, bottom: 14.0 } }) { mut v =>
         v.col("words", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
-            v.text("h", if left == 0 { "All sets done" } else if left == 1 { "1 set of similar photos" } else { "$left sets of similar photos" }, v.style(type_style(18.0, ui.FACE_SEMIBOLD, TEXT)))
+            v.text("h", alike_title(left, s.alike.len()), v.style(type_style(18.0, ui.FACE_SEMIBOLD, TEXT)))
             v.text("p", "These look alike but are not identical. Click a photo to cut it or to take that back.", v.style(type_style(13.0, ui.FACE_REGULAR, SOFT)))
         }
         v.row("acts", ui.Box { w: .Hug, gap: 10.0 }) { mut v =>
