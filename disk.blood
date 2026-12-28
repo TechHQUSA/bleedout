@@ -80,6 +80,7 @@ pub fn load(p: Places) -> State needs { std.sys.Fs } {
     let rules_file = "${p.data}/folders.tsv"
     if std.sys.Fs.exists(rules_file) ?? false { s.rules = read_rules(std.sys.Fs.read_text(rules_file) ?? "") }
     else if p.real { s.rules = read_rules(DEFAULT_RULES) }
+    s.log = read_log(std.sys.Fs.read_text("${p.data}/undo.tsv") ?? "")
     s.rebuild_queue()
     s
 }
@@ -181,13 +182,13 @@ const SCAN_SH: str = r#"( if /usr/bin/perl -e 'alarm 150; exec @ARGV' "$1" --sca
 /// Reads added folders in the background, because a network folder can take seconds. Returns true when one arrived.
 /// Nothing arrives while you review or finish: a file must not join a list you have already checked.
 pub fn spot_step(p: Places, mut s: State) -> bool needs { std.sys.Fs, std.sys.Process } {
-    if !s.reading() || s.screen == .Review || s.screen == .Finishing || s.screen == .Copies { return false }
+    if !s.reading() || s.screen == .Review || s.screen == .Finishing || s.screen == .Undoing || s.screen == .Copies { return false }
     let changed = false
     for i in 0..s.spots.len() {
         if s.spots[i].reach != .Reading { continue }
         if s.spots[i].answer.is_empty() {
             s.spots[i].answer = next_answer(p, mut s, "scan")
-            background(["-c", SCAN_SH.clone(), "sh", p.exe.clone(), s.spots[i].path.clone(), s.spots[i].answer.clone(), if s.spots[i].deep { "deep" } else { "loose" }])
+            let _ = background(["-c", SCAN_SH.clone(), "sh", p.exe.clone(), s.spots[i].path.clone(), s.spots[i].answer.clone(), if s.spots[i].deep { "deep" } else { "loose" }])
         } else if std.sys.Fs.exists(s.spots[i].answer) ?? false {
             let file = s.spots[i].answer.clone()
             s.take_spot(i, std.sys.Fs.read_text(file) ?? "")
@@ -257,7 +258,7 @@ pub fn start_copy_scan(p: Places, mut s: State) -> bool needs { std.sys.Fs, std.
     let list = s.suspects()
     s.copies_answer = next_answer(p, mut s, "copies")
     if list.is_empty() || !(try std.sys.write_text("${s.copies_answer}.list", list)).is_ok() { return false }
-    background(["-c", r#"( if /usr/bin/perl -e 'alarm 900; exec @ARGV' "$1" --copies "$2.list" "$2.part"; then mv "$2.part" "$2"; else : > "$2.none"; fi ) </dev/null >/dev/null 2>&1 &"#, "sh", p.exe.clone(), s.copies_answer.clone()])
+    let _ = background(["-c", r#"( if /usr/bin/perl -e 'alarm 900; exec @ARGV' "$1" --copies "$2.list" "$2.part"; then mv "$2.part" "$2"; else : > "$2.none"; fi ) </dev/null >/dev/null 2>&1 &"#, "sh", p.exe.clone(), s.copies_answer.clone()])
     true
 }
 
@@ -326,10 +327,22 @@ pub fn unchanged(it: Item) -> bool needs { std.sys.Fs } {
     st.kind is .File && st.len == it.size && st.modified.ns == it.mtime && st.inode == it.inode
 }
 
-priv fn to_trash_now(p: Places, s: State, batch: Vec<u64>) needs { std.sys.Process } {
+/// Runs `trash -v` and returns what it said, even when macOS refused some of the files.
+priv fn to_trash_now(p: Places, paths: Vec<str>) -> str needs { std.sys.Process } {
     let c = std.sys.command(p.trash)
-    for ix in batch { c.args.push(s.items[ix].path.clone()) }
-    let _: Option<std.sys.Output> = try std.sys.Process.run(c)
+    c.args = ["-v"]
+    for x in paths { c.args.push(x.clone()) }
+    let ran: Option<std.sys.Output> = try std.sys.Process.run_status(c)
+    match ran { .Some(o) => "${o.stdout}\n${o.stderr}", .None => "" }
+}
+
+/// Finds where a file went in lines like `# Moved "/a/b" to "/c/d"`.
+pub fn landed_at(said: str, path: str) -> str {
+    let head = "# Moved \"$path\" to \""
+    for line in said.lines() {
+        if line.starts_with(head) && line.ends_with("\"") && line.len() > head.len() + 1 { return line[head.len()..line.len() - 1].clone() }
+    }
+    ""
 }
 
 /// Network folders have no Trash, and macOS refuses to trash files there. Bleedout never deletes, so it moves them to a
@@ -340,7 +353,7 @@ const ASIDE_FN: str = r#"aside() {
   mkdir -p "$a" || return
   case "$n" in *.*) b="${n%.*}"; e=".${n##*.}";; *) b="$n"; e="";; esac
   k=1; c="$a/$n"; while [ -e "$c" ]; do k=$((k+1)); c="$a/$b $k$e"; done
-  mv -n "$1" "$c"
+  mv -n "$1" "$c" && [ ! -e "$1" ] && printf '# Moved "%s" to "%s"\n' "$1" "$c"
 }"#
 
 const ASIDE_ALL: str = r#"while [ $# -gt 1 ]; do aside "$1" "$2"; shift 2; done"#
@@ -374,13 +387,15 @@ pub fn trash_some(p: Places, mut s: State, limit: u64) needs { std.sys.Fs, std.s
     }
     s.to_trash = move rest
     if batch.is_empty() { return }
-    to_trash_now(p, s, batch)
+    let paths: Vec<str> = []
+    for ix in batch { paths.push(s.items[ix].path.clone()) }
+    let said = to_trash_now(p, paths)
     let refused: Vec<str> = []
     for ix in batch { if s.items[ix].added && (std.sys.Fs.exists(s.items[ix].path) ?? false) { refused.push(s.items[ix].path.clone()) } }
     if !refused.is_empty() {
         let args: Vec<str> = ["-c", "$ASIDE_FN\n$ASIDE_ALL", "sh"]
         for r in refused { args.push(r.clone()); args.push(s.trash_home(r)) }
-        background(args)
+        said.push(background(args))
     }
     for ix in batch {
         if std.sys.Fs.exists(s.items[ix].path) ?? true {
@@ -388,6 +403,8 @@ pub fn trash_some(p: Places, mut s: State, limit: u64) needs { std.sys.Fs, std.s
             s.items[ix].verdict = .Undecided
         } else {
             s.items[ix].gone = true
+            let it = s.items[ix].clone()
+            s.note_gone(it, landed_at(said, it.path), "")
             if refused.contains(s.items[ix].path) { count_aside(mut s, s.items[ix].clone()) } else {
                 s.trashed += 1
                 s.trashed_bytes += s.items[ix].size
@@ -422,18 +439,20 @@ if cp "$x" "$s" "$t" && cmp -s "$s" "$t"; then
   touch -r "$s" "$t"
   i=0; until mkdir "$lk" 2>/dev/null; do i=$((i+1)); [ "$i" -gt 600 ] && { rm -f "$t"; say failed; exit; }; sleep 0.1; done
   if same_there; then r=ok
-  elif mv -n "$t" "$c" && [ ! -e "$t" ] && [ -f "$c" ]; then r=ok; fi
+  elif mv -n "$t" "$c" && [ ! -e "$t" ] && [ -f "$c" ]; then r=ok+; fi
   rmdir "$lk"
 fi
-rm -f "$t"; say "$r $c"
+rm -f "$t"; case "$r" in ok+) say "ok+$c";; *) say "$r $c";; esac
 ) </dev/null >/dev/null 2>&1 &"#
 
-const TRASH_SH: str = r#"( "$2" "$1"; w=done; if [ -e "$1" ] && [ -n "$4" ]; then aside "$1" "$4"; w=aside; fi; echo $w > "$3.tmp" && mv "$3.tmp" "$3" ) </dev/null >/dev/null 2>&1 &"#
+const TRASH_SH: str = r#"( o=$("$2" -v "$1" 2>&1); w=done; if [ -e "$1" ] && [ -n "$4" ]; then o=$(aside "$1" "$4"); w=aside; fi; printf '%s\n%s\n' "$w" "$o" > "$3.tmp" && mv "$3.tmp" "$3" ) </dev/null >/dev/null 2>&1 &"#
 
-priv fn background(args: Vec<str>) needs { std.sys.Process } {
+/// Runs a shell script and returns what it printed. Scripts that end in `&` return at once and print nothing.
+priv fn background(args: Vec<str>) -> str needs { std.sys.Process } {
     let c = std.sys.command("/bin/sh")
     c.args = args.clone()
-    let _: Option<std.sys.Output> = try std.sys.Process.run(c)
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(c)
+    match ran { .Some(o) => o.stdout.clone(), .None => "" }
 }
 
 /// The file stays on this Mac, still marked Keep, so the next finish offers it again.
@@ -476,12 +495,16 @@ pub fn move_step(p: Places, mut s: State) -> bool needs { std.sys.Fs, std.sys.Pr
                     s.mover.aside += 1
                     s.mover.aside_bytes += lane.job.item.size
                 }
-                left_home(p, mut s, lane.job, lane.landed)
+                // A copy that was there before isn't ours to take away again.
+                let ours = lane.landed.starts_with("+")
+                let landed = if lane.landed.is_empty() { "" } else { lane.landed[1..lane.landed.len()].clone() }
+                s.note_gone(lane.job.item, landed_at(said, lane.job.item.path), if ours { landed.clone() } else { "" })
+                left_home(p, mut s, lane.job, landed)
             }
         } else if said.starts_with("ok") && unchanged(lane.job.item) {
             // The copy is proven good, so the original can go to the Trash.
-            background(["-c", "$ASIDE_FN\n$TRASH_SH", "sh", lane.job.item.path.clone(), p.trash.clone(), lane.status.clone(), if lane.job.item.added { s.trash_home(lane.job.item.path) } else { "" }])
-            still.push(Lane { job: lane.job.clone(), status: lane.status.clone(), trashing: true, landed: if said.len() > 4 { said[3..said.len() - 1].clone() } else { "" } })
+            let _ = background(["-c", "$ASIDE_FN\n$TRASH_SH", "sh", lane.job.item.path.clone(), p.trash.clone(), lane.status.clone(), if lane.job.item.added { s.trash_home(lane.job.item.path) } else { "" }])
+            still.push(Lane { job: lane.job.clone(), status: lane.status.clone(), trashing: true, landed: if said.len() > 4 { said[2..said.len() - 1].clone() } else { "" } })
         } else {
             stay(mut s, lane.job)
             if said.starts_with("offline") && !s.mover.offline.contains(lane.job.dest) {
@@ -503,10 +526,104 @@ pub fn move_step(p: Places, mut s: State) -> bool needs { std.sys.Fs, std.sys.Pr
         s.mover.seq += 1
         let id = "${s.mover.run}-${s.mover.seq}"
         let status = "${p.previews}/move-$id.status"
-        background(["-c", MOVE_SH.clone(), "sh", job.item.path.clone(), job.dest.clone(), job.item.name.clone(), status.clone(), "${p.previews}/move.lock", id])
+        let _ = background(["-c", MOVE_SH.clone(), "sh", job.item.path.clone(), job.dest.clone(), job.item.name.clone(), status.clone(), "${p.previews}/move.lock", id])
         s.mover.lanes.push(Lane { job, status })
     }
     changed
+}
+
+/// What came of an undo: the files that are back, and the ones still where the finish put them.
+pub struct PutBack { pub back: u64 = 0, pub left: Vec<Gone> = [] }
+
+/// Puts the files of the last finish back. Never overwrites: when something else has the old name now, the file stays
+/// where it is. Copies Bleedout made for kept files go to the Trash, but only after the original is home.
+pub fn put_back(trash: str, log: Vec<Gone>) -> PutBack needs { std.sys.Fs, std.sys.Process } {
+    let r = PutBack {}
+    let copies: Vec<str> = []
+    for g in log {
+        if !bring_home(g) { r.left.push(g.clone()); continue }
+        r.back += 1
+        if g.copy.is_empty() { continue }
+        let st = std.sys.Fs.stat(g.copy) catch { std.sys.IoError { .. } => continue }
+        // A copy that was changed since then is yours, so it stays. Network drives keep dates less exactly.
+        let apart = if st.modified.ns > g.mtime { st.modified.ns - g.mtime } else { g.mtime - st.modified.ns }
+        if st.kind is .File && st.len == g.size && apart < 2_000_000_000 { copies.push(g.copy.clone()) }
+    }
+    let at: u64 = 0
+    let p = Places { home: "", data: "", previews: "", trash: trash.clone() }
+    while at < copies.len() {
+        let some = copies.slice(at, std.num.min<u64>(at + 50, copies.len()))
+        let _ = to_trash_now(p, some)
+        let args: Vec<str> = ["-c", "$ASIDE_FN\n$ASIDE_ALL", "sh"]
+        for c in some { if std.sys.Fs.exists(c) ?? false { args.push(c.clone()); args.push(parent_of(c)) } }
+        if args.len() > 3 { let _ = background(args) }
+        at += 50
+    }
+    r
+}
+
+priv fn bring_home(g: Gone) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if g.to.is_empty() || (std.sys.Fs.exists(g.from) ?? true) { return false }
+    let st = std.sys.Fs.stat(g.to) catch { std.sys.IoError { .. } => return false }
+    if !(st.kind is .File) || st.len != g.size { return false }
+    if !(try std.sys.Fs.make_dir_all(parent_of(g.from))).is_ok() { return false }
+    let c = std.sys.command("/bin/mv")
+    c.args = ["-n", g.to.clone(), g.from.clone()]
+    let _: Option<std.sys.Output> = try std.sys.Process.run(c)
+    (std.sys.Fs.exists(g.from) ?? false) && !(std.sys.Fs.exists(g.to) ?? true)
+}
+
+/// `Bleedout --undo LOG OUT`. The answer is the number of files that are back, then the ones that aren't.
+pub fn undo_cli() -> Option<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let a = std.os.args()
+    if a.len() != 4 || a[0] != "--undo" { return .None }
+    let r = put_back(a[3], read_log(std.sys.Fs.read_text(a[1]) ?? ""))
+    if (try std.sys.write_text(a[2], "${r.back}\n${encode_log(r.left)}")).is_ok() { .Some(0) } else { .Some(1) }
+}
+
+/// Starts the undo in the background. The log on disk stays until the answer is in, so a crash loses nothing.
+pub fn start_undo(p: Places, mut s: State) needs { std.sys.Fs, std.sys.Process } {
+    s.undo_answer = next_answer(p, mut s, "undo")
+    if !save_log(p, s) { s.undo_answer = ""; s.screen = .Done; s.undo_note = "Bleedout couldn't write its log, so nothing was moved."; return }
+    s.log_unsaved = false
+    let _ = background(["-c", r#"( "$1" --undo "$2" "$3.part" "$4" || : > "$3.part"; mv "$3.part" "$3" ) </dev/null >/dev/null 2>&1 &"#, "sh", p.exe.clone(), "${p.data}/undo.tsv", s.undo_answer.clone(), p.trash.clone()])
+}
+
+/// Picks up the undo's answer and reads the folders again. Returns true when it was there.
+/// Files come back with the choice they had, so Review shows them again before anything else happens.
+pub fn take_undo(p: Places, mut s: State) -> bool needs { std.sys.Fs } {
+    if s.undo_answer.is_empty() || !(std.sys.Fs.exists(s.undo_answer) ?? false) { return false }
+    let text = std.sys.Fs.read_text(s.undo_answer) ?? ""
+    let cut = text.find("\n") catch { NotFound {} => 0 }
+    let back = if cut == 0 { 0 } else { std.num.parse_u64(text[0..cut]) ?? 0 }
+    let rest = text[(if cut == 0 { 0 } else { cut + 1 })..text.len()].clone()
+    let left: Vec<Gone> = if cut == 0 { s.log.clone() } else { read_log(rest) }
+    let stuck: Set<str> = Set.new()
+    for g in left { let _ = stuck.insert(g.from.clone()) }
+    for g in s.log {
+        if !stuck.contains(g.from) { s.parked.push("${if g.verdict == .Cut { "cut" } else { "keep" }}\t${g.size}\t${g.mtime}\t${g.from}\n") }
+    }
+    let _ = save(p, s)
+    let _ = save_rules_if_new(p, s)
+    let _ = save_settings(p, s)
+    let fresh = load(p)
+    fresh.gore = s.gore
+    fresh.run = s.run
+    fresh.seq = s.seq
+    fresh.mover = Mover { run: s.mover.run, seq: s.mover.seq }
+    fresh.log = move left
+    fresh.log_unsaved = true
+    fresh.recount = true
+    fresh.screen = .Done
+    fresh.undo_note = if fresh.log.is_empty() { "${files(back)} back where ${if back == 1 { "it was" } else { "they were" }}" } else { "${files(back)} back, ${files(fresh.log.len())} could not be put back" }
+    s = move fresh
+    true
+}
+
+priv fn save_rules_if_new(p: Places, s: State) -> bool needs { std.sys.Fs } { if s.rules_unsaved { save_rules(p, s) } else { true } }
+
+pub fn save_log(p: Places, s: State) -> bool needs { std.sys.Fs } {
+    (try std.sys.write_text("${p.data}/undo.tsv", encode_log(s.log))).is_ok()
 }
 
 /// Drops the files that are gone. Item numbers change, so history and previews reset.

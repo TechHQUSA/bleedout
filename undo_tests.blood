@@ -1,0 +1,122 @@
+/// Undoing the last finish: every file goes home, and nothing is ever overwritten.
+namespace bleedout
+
+/// A stand-in for `trash -v`: it renames files that clash and says where each one went, like macOS does.
+/// It refuses everything under Share, like macOS does on a network folder.
+priv fn talking_trash(home: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let body = r#"#!/bin/sh
+[ "$1" = -v ] && shift
+for f in "$@"; do
+  case "$f" in */Share/*) echo "refused $f" >&2; continue;; esac
+  n="${f##*/}"; t="BIN/$n"; k=1; while [ -e "$t" ]; do k=$((k+1)); t="BIN/$n $k"; done
+  mv "$f" "$t" && printf '# Moved "%s" to "%s"\n' "$f" "$t"
+done
+"#
+    std.sys.write_text("$home/trash.sh", std.text.replace(body, "BIN", "$home/Bin"))?
+    let ch = std.sys.command("/bin/chmod")
+    ch.args = ["+x", "$home/trash.sh"]
+    let _: Option<std.sys.Output> = try std.sys.Process.run(ch)
+    "$home/trash.sh"
+}
+
+test "finding where the Trash put a file" {
+    let said = "# Moved \"/d/a \"b\".txt\" to \"/t/a \"b\".txt 09-15.txt\"\nnoise\n"
+    assert landed_at(said, "/d/a \"b\".txt") == "/t/a \"b\".txt 09-15.txt"
+    assert landed_at(said, "/d/a") == ""
+}
+
+test "the log survives saving, with odd names and missing parts" {
+    let log: Vec<Gone> = [Gone { verdict: .Cut, size: 5, mtime: -7, from: "/a/x\ty.txt", to: "/t/x\ty.txt" }, Gone { verdict: .Keep, size: 6, mtime: 8, from: "/a/b", to: "", copy: "/p/b" }]
+    let back = read_log(encode_log(log))
+    assert back.len() == 2 && encode_log(back) == encode_log(log)
+    assert back[0].from == "/a/x\ty.txt" && back[0].verdict == .Cut && back[1].to == "" && back[1].copy == "/p/b"
+    assert read_log("junk\n\n\n\nmore").is_empty()
+}
+
+test "a whole finish can be undone, from the Trash, the share and the type folders" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
+        let raw = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = std.sys.Fs.resolve(raw)?
+        let p = home_with(home, ["Downloads", "Work/sub", "Share/sub", "Prints", "cache", "Bin"])?
+        p.trash = talking_trash(home)?
+        let texts = [("Downloads/same.txt", "one"), ("Work/sub/same.txt", "two"), ("Share/sub/far.zip", "three"), ("Downloads/new.stl", "a model"), ("Downloads/had.stl", "known model"), ("Share/net.stl", "net model")]
+        for x in texts { std.sys.write_text("$home/${x.0}", x.1)? }
+        std.sys.write_text("$home/Prints/had.stl", "known model")?
+        let s = load(p)
+        s.set_dest("stl", "$home/Prints")
+        for d in ["Work", "Share"] { add_folder(p, mut s, "$home/$d") }
+        s.set_deep(0, true)
+        s.set_deep(1, true)
+        read_all(p, mut s)
+        assert s.items.len() == 6
+        for it in mut s.items { it.verdict = if it.name.ends_with(".stl") { .Keep } else { .Cut } }
+        finish_all(p, mut s)
+        for x in texts { assert !std.sys.Fs.exists("$home/${x.0}")? }
+        assert s.log.len() == 6 && s.can_undo() && save_log(p, s)
+        // The folder is gone as well, and has to come back.
+        std.sys.Fs.remove_tree("$home/Work/sub")?
+        let r = put_back(p.trash, read_log(std.sys.Fs.read_text("$home/undo.tsv")?))
+        assert r.back == 6 && r.left.is_empty()
+        for x in texts { assert std.sys.Fs.read_text("$home/${x.0}")? == x.1 }
+        // Copies we made are taken away again. The one that was there before stays.
+        assert !std.sys.Fs.exists("$home/Prints/new.stl")? && !std.sys.Fs.exists("$home/Prints/net.stl")?
+        assert std.sys.Fs.read_text("$home/Prints/had.stl")? == "known model"
+        // The app picks up the answer and shows the files with their old choices.
+        s.screen = .Undoing
+        s.undo_answer = "$home/cache/u.answer"
+        std.sys.write_text(s.undo_answer, "6\n")?
+        assert take_undo(p, mut s) && s.screen == .Done && s.log.is_empty() && !s.can_undo()
+        read_all(p, mut s)
+        assert s.count(.Cut) == 3 && s.count(.Keep) == 3 && s.undo_note.starts_with("6 files back")
+    }
+}
+
+test "undo never overwrites, and keeps what it could not put back" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
+        let raw = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = std.sys.Fs.resolve(raw)?
+        let p = home_with(home, ["Downloads", "cache", "Bin", "Prints"])?
+        p.trash = talking_trash(home)?
+        for n in ["a.txt", "b.txt", "c.txt"] { std.sys.write_text("$home/Downloads/$n", "old $n")? }
+        std.sys.write_text("$home/Downloads/m.stl", "model")?
+        let s = load(p)
+        s.set_dest("stl", "$home/Prints")
+        for it in mut s.items { it.verdict = if it.name == "m.stl" { .Keep } else { .Cut } }
+        finish_all(p, mut s)
+        assert s.log.len() == 4
+        std.sys.write_text("$home/Downloads/a.txt", "a newer file")?
+        std.sys.Fs.remove("$home/Bin/b.txt")?
+        std.sys.write_text("$home/Prints/m.stl", "model, edited since")?
+        let r = put_back(p.trash, s.log)
+        assert r.back == 2 && r.left.len() == 2
+        assert std.sys.Fs.read_text("$home/Downloads/a.txt")? == "a newer file" && std.sys.Fs.read_text("$home/Bin/a.txt")? == "old a.txt"
+        assert std.sys.Fs.read_text("$home/Downloads/c.txt")? == "old c.txt" && std.sys.Fs.read_text("$home/Downloads/m.stl")? == "model"
+        // You changed the copy, so it is yours now.
+        assert std.sys.Fs.read_text("$home/Prints/m.stl")? == "model, edited since"
+        s.screen = .Undoing
+        s.undo_answer = "$home/cache/u.answer"
+        std.sys.write_text(s.undo_answer, "2\n${encode_log(r.left)}")?
+        assert take_undo(p, mut s) && s.log.len() == 2 && s.can_undo() && s.undo_note.contains("2 files could not")
+    }
+}
+
+test "a crashed undo forgets nothing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
+        let raw = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = std.sys.Fs.resolve(raw)?
+        let p = home_with(home, ["Downloads", "cache"])?
+        let s = load(p)
+        s.log = [Gone { verdict: .Cut, size: 1, mtime: 1, from: "$home/Downloads/x", to: "$home/Bin/x" }]
+        assert save_log(p, s) && load(p).log.len() == 1
+        s.screen = .Undoing
+        s.undo_answer = "$home/cache/u.answer"
+        std.sys.write_text(s.undo_answer, "")?
+        assert take_undo(p, mut s) && s.log.len() == 1
+    }
+}

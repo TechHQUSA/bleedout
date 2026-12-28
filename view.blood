@@ -410,6 +410,17 @@ priv fn draw_folders(s: State, mut v: ui.View<Msg>) {
                 v.button_styled("pick", if dest.is_empty() { "Choose folder" } else { "Change" }, v.style(button_style(LINE, LINE_HI)), .Pick { slot: i })
             }
         }
+        if s.can_undo() {
+            section(mut v, "last", "Last finish", "Put every file back where it was, from the Trash and from the folders they moved to.")
+            let st = v.style(ui.Style { bg: .Some(rgb(CARD)), radius: 10.0, pad: ui.Insets.xy(16.0, 10.0) })
+            v.row("undo", ui.Box { h: .Fixed { pt: 60.0 }, align: .Center, gap: 12.0, style: st }) { mut v =>
+                v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                    v.text("k", "${files(s.log.len())}, ${human(log_bytes(s.log))}", v.style(type_style(14.0, ui.FACE_SEMIBOLD, TEXT)))
+                    v.text("n", names_of(gone_names(s.log)), v.style(type_style(12.0, ui.FACE_REGULAR, SOFT)))
+                }
+                v.button_styled("go", "Put them back", v.style(button_style(LINE, LINE_HI)), .PutBack)
+            }
+        }
         section(mut v, "look", "Appearance", "How Bleedout looks.")
         let card_st = v.style(ui.Style { bg: .Some(rgb(CARD)), radius: 10.0, pad: ui.Insets.xy(16.0, 10.0) })
         v.row("blood", ui.Box { h: .Fixed { pt: 60.0 }, align: .Center, gap: 12.0, style: card_st }) { mut v =>
@@ -429,6 +440,14 @@ priv fn folder_names(paths: Vec<str>) -> Vec<str> {
     out
 }
 
+priv fn log_bytes(log: Vec<Gone>) -> u64 { let n: u64 = 0; for g in log { n += g.size }; n }
+
+priv fn gone_names(log: Vec<Gone>) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in log { out.push(folder_name(g.from)) }
+    out
+}
+
 priv fn names_of(list: Vec<str>) -> str {
     let out: str = ""
     for i in 0..std.num.min<u64>(4, list.len()) { if i > 0 { out.push(", ") }; out.push(shorten(list[i], 32)) }
@@ -442,6 +461,19 @@ priv fn draw_done(s: State, mut v: ui.View<Msg>) {
         if s.screen == .Finishing {
             let done = s.trashed + s.aside - s.mover.aside
             message(mut v, "Moving ${files(done + s.to_trash.len())} to the Trash", "$done done")
+            return
+        }
+        if s.screen == .Undoing {
+            message(mut v, "Putting ${files(s.log.len())} back", "Each one goes back to the folder it came from.")
+            return
+        }
+        if !s.undo_note.is_empty() {
+            message(mut v, s.undo_note, if s.log.is_empty() { "They have the choices you gave them, so you can change your mind." } else { "Something else has the old name now, the drive is away, or the Trash was emptied." })
+            if !s.log.is_empty() { v.text("left", names_of(gone_names(s.log)), small) }
+            v.row("acts", ui.Box { w: .Hug, gap: 10.0, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+                if !s.log.is_empty() { v.button_styled("undo", "Try again", v.style(button_style(LINE, LINE_HI)), .PutBack) }
+                v.button_styled("more", "Keep sorting", v.style(button_style(BONE, BONE_HI)), .Back)
+            }
             return
         }
         let m = s.mover
@@ -470,6 +502,7 @@ priv fn draw_done(s: State, mut v: ui.View<Msg>) {
         if !m.stuck.is_empty() { v.text("stuck", "Kept, but not moved: ${names_of(m.stuck)}", small) }
         if !s.skipped.is_empty() { v.text("skip", "Not trashed, because they changed or could not be moved: ${names_of(s.skipped)}", small) }
         v.row("acts", ui.Box { w: .Hug, gap: 10.0, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+            if s.can_undo() { v.button_styled("undo", "Undo all of it", v.style(button_style(LINE, LINE_HI)), .PutBack) }
             v.button_styled("open", "Open Trash", v.style(button_style(LINE, LINE_HI)), .OpenTrash)
             v.button_styled("more", "Keep sorting", v.style(button_style(BONE, BONE_HI)), .Back)
         }
@@ -487,7 +520,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 .Review => draw_review(s, mut v)
                 .Folders => draw_folders(s, mut v)
                 .Copies => draw_copies(s, mut v)
-                .Finishing | .Done => draw_done(s, mut v)
+                .Finishing | .Done | .Undoing => draw_done(s, mut v)
             }
         }
         gore_front(s.gore, mut v)

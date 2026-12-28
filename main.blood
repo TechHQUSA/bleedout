@@ -9,7 +9,7 @@ const MAX_THUMBS: u64 = 220
 pub struct Loader { pub asked: Set<u64> = Set.new() }
 
 pub fn busy(s: State) -> bool {
-    if s.unsaved || s.rules_unsaved || s.settings_unsaved || !s.jobs.is_empty() || s.recount || s.screen == .Finishing { return true }
+    if s.unsaved || s.rules_unsaved || s.settings_unsaved || s.log_unsaved || !s.jobs.is_empty() || s.recount || s.screen == .Finishing || s.screen == .Undoing { return true }
     for sp in s.spots { if sp.reach == .Reading && sp.answer.is_empty() { return true } }
     if s.screen == .Swipe {
         for n in 0..AHEAD { if s.ahead(n) is .Some(ix) && pic_of(s.pics, ix) is .None { return true } }
@@ -62,6 +62,7 @@ pub fn do_jobs(p: Places, mut s: State) needs { std.sys.Process, std.sys.Fs, ui.
     for j in jobs { match j {
         .Look { ix } => look(s.items[ix])
         .OpenTrash => open_trash(p)
+        .PutBack => start_undo(p, mut s)
         .Pick { slot } => pick_folder(mut s, slot)
         .AddSpot => pick_spots(p, mut s)
     } }
@@ -72,6 +73,15 @@ pub fn pump(p: Places, mut s: State, mut l: Loader, mut win: ui.Window) -> bool
     needs { ui.WindowHost, std.sys.Fs, std.sys.Process }
 {
     let changed = false
+    if s.screen == .Undoing {
+        if !(std.sys.Fs.exists(s.undo_answer) ?? false) { return false }
+        // Item numbers change, so the pictures go first.
+        drop_pics(mut s.pics, [], mut win)
+        drop_pics(mut s.thumbs, [], mut win)
+        l.asked = Set.new()
+        return take_undo(p, mut s)
+    }
+    if s.log_unsaved && save_log(p, s) { s.log_unsaved = false }
     if s.unsaved && save(p, s) { s.unsaved = false }
     if s.rules_unsaved && save_rules(p, s) { s.rules_unsaved = false }
     if s.settings_unsaved && save_settings(p, s) { s.settings_unsaved = false }
@@ -115,7 +125,7 @@ pub fn pump(p: Places, mut s: State, mut l: Loader, mut win: ui.Window) -> bool
             if !s.to_trash.is_empty() { trash_some(p, mut s, 25); changed = true }
             else { finish(mut s); l.asked = Set.new(); changed = true }
         }
-        .Done | .Folders => {}
+        .Done | .Folders | .Undoing => {}
     }
     changed
 }
@@ -137,6 +147,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         if bleedout.mesh.cli() is .Some(code) { return code }
         if copies_cli() is .Some(code) { return code }
         if scan_cli() is .Some(code) { return code }
+        if undo_cli() is .Some(code) { return code }
         let p = places() catch { std.sys.IoError { path, .. } => {
             std.sys.Stdio.eprintln("Bleedout can't write to $path")
             return 1
@@ -159,6 +170,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         if s.unsaved { let _ = save(p, s) }
         if s.rules_unsaved { let _ = save_rules(p, s) }
         if s.settings_unsaved { let _ = save_settings(p, s) }
+        if s.log_unsaved { let _ = save_log(p, s) }
         clear_previews(p.previews)
     }
     0

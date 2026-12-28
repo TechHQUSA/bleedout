@@ -11,7 +11,7 @@ pub enum Source { Downloads, Screenshots, Folder }
 pub enum Filter { All, Screenshots, Downloads, Folders }
 
 @derive(Copy, Eq)
-pub enum Screen { Swipe, Review, Folders, Copies, Finishing, Done }
+pub enum Screen { Swipe, Review, Folders, Copies, Finishing, Done, Undoing }
 
 pub struct Item {
     pub path: str
@@ -68,7 +68,19 @@ pub struct Pic {
 
 /// Things the user asked for that touch the disk. The main loop does them.
 @derive(Copy, Eq)
-pub enum Job { Look { ix: u64 }, OpenTrash, Pick { slot: u64 }, AddSpot }
+pub enum Job { Look { ix: u64 }, OpenTrash, PutBack, Pick { slot: u64 }, AddSpot }
+
+/// One file that left its place in the last finish, so it can come back.
+pub struct Gone {
+    pub verdict: Verdict
+    pub size: u64
+    pub mtime: i64
+    pub from: str
+    /// Where the original is now: in the Trash or in a "Bleedout Trash" folder. Empty when macOS didn't say.
+    pub to: str
+    /// The copy Bleedout made in the folder for its type. Empty when there is none, or it was there before.
+    pub copy: str = ""
+}
 
 pub struct Move { pub item: Item, pub dest: str }
 
@@ -140,6 +152,12 @@ pub struct State {
     pub aside: u64 = 0
     pub aside_bytes: u64 = 0
     pub aside_in: Vec<str> = []
+    /// Everything the last finish moved. Saved, so it can be undone after a restart too.
+    pub log: Vec<Gone> = []
+    pub log_unsaved: bool = false
+    pub undo_answer: str = ""
+    /// One line about how the last undo went.
+    pub undo_note: str = ""
     pub trashed: u64 = 0
     pub trashed_bytes: u64 = 0
     pub skipped: Vec<str> = []
@@ -163,6 +181,7 @@ pub enum Msg {
     Back
     Toggle { ix: u64 }
     Finish
+    PutBack
     Folders
     Copies
     KeepThis { group: u64, ix: u64 }
@@ -681,7 +700,10 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.trashed = 0
             s.trashed_bytes = 0
             s.skipped = []
+            s.undo_note = ""
             if !s.mover.running() {
+                s.log = []
+                s.log_unsaved = true
                 s.aside = 0
                 s.aside_bytes = 0
                 s.aside_in = []
@@ -702,6 +724,12 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.screen = .Finishing
         }
         .OpenTrash => s.jobs.push(.OpenTrash)
+        .PutBack => if s.can_undo() {
+            s.flying = .None
+            s.undo_note = ""
+            s.screen = .Undoing
+            s.jobs.push(.PutBack)
+        }
         .Recheck => {
             for it in mut s.items { if it.verdict == .Keep && !it.leaving && !it.gone { it.verdict = .Undecided } }
             s.history = []
@@ -717,6 +745,38 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
 priv fn line_of(it: Item) -> str {
     let v = match it.verdict { .Undecided => "", .Keep => "keep", .Cut => "cut" }
     if v.is_empty() || it.path.contains("\n") { "" } else { "$v\t${it.size}\t${it.mtime}\t${it.path}\n" }
+}
+
+pub fn State.can_undo(s: State) -> bool { !s.log.is_empty() && !s.mover.running() && s.to_trash.is_empty() && s.screen != .Undoing }
+
+/// Four lines for each file: what it was, where from, where to, and the copy.
+pub fn encode_log(log: Vec<Gone>) -> str {
+    let out: str = ""
+    for g in log { out.push("${if g.verdict == .Cut { "cut" } else { "keep" }}\t${g.size}\t${g.mtime}\n${g.from}\n${g.to}\n${g.copy}\n") }
+    out
+}
+
+pub fn read_log(text: str) -> Vec<Gone> {
+    let out: Vec<Gone> = []
+    let l = text.split("\n")
+    let i: u64 = 0
+    while i + 3 < l.len() {
+        let f = l[i].split("\t")
+        if f.len() == 3 && l[i + 1].starts_with("/") {
+            out.push(Gone {
+                verdict: if f[0] == "cut" { .Cut } else { .Keep }, size: std.num.parse_u64(f[1]) ?? 0, mtime: std.num.parse_i64(f[2]) ?? 0
+                from: l[i + 1].clone(), to: l[i + 2].clone(), copy: l[i + 3].clone()
+            })
+        }
+        i += 4
+    }
+    out
+}
+
+pub fn State.note_gone(mut s: State, it: Item, to: str, copy: str) {
+    if it.path.contains("\n") || to.contains("\n") || copy.contains("\n") { return }
+    s.log.push(Gone { verdict: it.verdict, size: it.size, mtime: it.mtime, from: it.path.clone(), to: to.clone(), copy: copy.clone() })
+    s.log_unsaved = true
 }
 
 /// One saved line per decision. The size and date are part of the key, so a changed file comes back.
