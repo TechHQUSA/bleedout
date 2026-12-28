@@ -9,6 +9,9 @@ const ALIKE: f32 = 0.965
 const TINT: f32 = 16.0
 /// And when no single spot differs by more than this. A spot that does means something in the picture changed.
 const SPOT: f32 = 60.0
+/// The same for colour, so a red one and a blue one of the same thing never match.
+const HUE: f32 = 26.0
+const TINTS: u32 = 8
 /// Stop opening new photos after this long. The rest wait for the next time.
 const OPEN_NS: u64 = 300_000_000_000
 
@@ -20,11 +23,11 @@ priv fn grey_of(px: [u8], i: u64) -> u64 { (px[i].to_u64() * 77 + px[i + 1].to_u
 /// Works out the look of an opened picture. `w` and `h` are its real size, which can be bigger than `img`.
 pub fn look_of(img: image.Image, w: u32, h: u32) -> Option<Look> {
     let small = image.resample(img, GRID, GRID, .Box) catch { _ => return .None }
-    let tiny = image.resample(img, 4, 4, .Box) catch { _ => return .None }
+    let tiny = image.resample(img, TINTS, TINTS, .Box) catch { _ => return .None }
     let grey: Vec<u8> = []
     for i in 0..(GRID * GRID).to_u64() { grey.push(grey_of(small.pixels, i * 4).to_u8()) }
     let tint: Vec<u8> = []
-    for i in 0..16u64 { for c in 0..3u64 { tint.push(tiny.pixels[i * 4 + c]) } }
+    for i in 0..(TINTS * TINTS).to_u64() { for c in 0..3u64 { tint.push(tiny.pixels[i * 4 + c]) } }
     // Edges: how far each point is from the middle of its neighbours. Blurry photos have few strong ones.
     let sum: u64 = 0
     let n: u64 = 0
@@ -69,6 +72,22 @@ pub fn likeness(a: Look, b: Look) -> f32 {
     ab / std.f32.sqrt(aa * bb)
 }
 
+/// The biggest colour change in any spot, with changes in brightness taken out.
+pub fn hue_gap(a: Look, b: Look) -> f32 {
+    let most: f32 = 0.0
+    let i: u64 = 0
+    while i + 2 < a.tint.len() {
+        let r = a.tint[i].to_f32() - b.tint[i].to_f32()
+        let g = a.tint[i + 1].to_f32() - b.tint[i + 1].to_f32()
+        let l = a.tint[i + 2].to_f32() - b.tint[i + 2].to_f32()
+        let high = std.num.max<f32>(r, std.num.max<f32>(g, l))
+        let low = std.num.min<f32>(r, std.num.min<f32>(g, l))
+        most = std.num.max<f32>(most, high - low)
+        i += 3
+    }
+    most
+}
+
 pub fn alike(a: Look, b: Look) -> bool {
     // The same shape first: a photo and its crop are not the same photo.
     let ra = a.w.to_f32() / a.h.to_f32()
@@ -76,7 +95,9 @@ pub fn alike(a: Look, b: Look) -> bool {
     if std.f32.abs(ra - rb) > 0.03 * ra { return false }
     for i in 0..a.grey.len() { if i < b.grey.len() && std.f32.abs(a.grey[i].to_f32() - b.grey[i].to_f32()) > SPOT { return false } }
     let off: f32 = 0.0
+    if a.tint.len() != b.tint.len() || a.tint.is_empty() { return false }
     for i in 0..a.tint.len() { off += std.f32.abs(a.tint[i].to_f32() - b.tint[i].to_f32()) }
+    if hue_gap(a, b) > HUE { return false }
     off / a.tint.len().to_f32() < TINT && likeness(a, b) >= ALIKE
 }
 
@@ -120,7 +141,7 @@ priv fn read_look(f: Vec<str>) -> Option<Look> {
     if f.len() < 5 { return .None }
     let grey = (try std.enc.hex_decode_vec(f[3])).ok() ?? []
     let tint = (try std.enc.hex_decode_vec(f[4])).ok() ?? []
-    if grey.len() != 256 || tint.len() != 48 { return .None }
+    if grey.len() != 256 || tint.len() != 192 { return .None }
     .Some(Look { grey, tint, w: std.num.parse_u32(f[0]) ?? 1, h: std.num.parse_u32(f[1]) ?? 1, crisp: std.num.parse_u64(f[2]) ?? 0 })
 }
 
@@ -141,7 +162,10 @@ pub fn find_similar(list: str, memory: str, scratch: str) -> str needs { std.sys
     let fresh = false
     for f in files {
         let l: Option<Look> = .None
-        if old.lookup(f) is .Some(h) { l = read_look(h.split("\t")) }
+        let have = old.lookup(f) ?? ""
+        l = read_look(have.split("\t"))
+        // Notes this version can't read are made again. "0" means the photo itself could not be opened.
+        if l is .Some(_) || have.starts_with("0\t0\t") {}
         else if std.perf.now_ns() - started < OPEN_NS {
             l = open_photo(saved_path(f), scratch)
             // A photo that can't be opened is remembered too, or it would be tried again every time.

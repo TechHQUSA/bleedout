@@ -34,6 +34,9 @@ done
 "$W/main" --render "$W/t.stl" "$W/o.png"
 "$W/main" --render "$W/t.3mf" "$W/o.png"
 "$W/main" --copies "$W/list" "$W/out" "$W/memory"
+sips -s format jpeg "$W/o.png" --out "$W/p.jpg" >/dev/null
+for i in 1 2 3 4; do cp "$W/p.jpg" "$W/p$i.jpg"; printf '1\t1\t%s\t%s\n' "$i" "$W/p$i.jpg"; done > "$W/photos"
+"$W/main" --similar "$W/photos" "$W/out2" "$W/memory2"
 "$W/bench.main"
 xcrun llvm-profdata merge -sparse -o assets/bleedout.profdata "$W"/raw/*.profraw
 echo "Recorded assets/bleedout.profdata"

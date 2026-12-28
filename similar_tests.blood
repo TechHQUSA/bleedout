@@ -11,7 +11,7 @@ priv fn scene(dx: f32, light: f32, soft: f32, mark: bool) -> image.Image {
             let d = std.f32.sqrt(ax * ax + ay * ay)
             let k = ui.clamp01((70.0 - d) / soft + 0.5)
             let c = 40.0 + k * 170.0 * light + x.to_f32() * 0.1
-            let n = if mark && x > 230 && x < 290 && y > 160 && y < 220 { 235.0 } else { c }
+            let n = if mark && x > 239 && x < 261 && y > 164 && y < 181 { 235.0 } else { c }
             px.push(n.to_u8()); px.push((n * 0.8).to_u8()); px.push((n * 0.6).to_u8()); px.push(255)
         }
     }
@@ -30,6 +30,17 @@ test "a second shot of the same thing matches, and a changed scene does not" {
     tall.w = 3000
     tall.h = 4000
     assert !alike(a, tall)
+}
+
+test "the same thing in another colour is not the same photo" {
+    let red = scene(0.0, 1.0, 2.0, false)
+    let blue = scene(0.0, 1.0, 2.0, false)
+    for i in 0..(320 * 240) {
+        let at = i * 4
+        if blue.pixels[at] > 150 { let r = blue.pixels[at]; blue.pixels[at] = blue.pixels[at + 2]; blue.pixels[at + 2] = r }
+    }
+    assert likeness(seen_as(red), seen_as(blue)) > ALIKE
+    assert !alike(seen_as(red), seen_as(blue))
 }
 
 test "empty walls and white pages match nothing" {
@@ -86,6 +97,9 @@ test "looks are remembered, so a photo is opened once" {
         for n in ["a", "b", "c", "bad"] { list.push("1\t1\t1\t$home/$n.jpg\n") }
         let first = find_similar(list, "$home/mem.tsv", "$home/x.png")
         assert first.lines().len() == 2 && first.contains("\t320\t240\t") && first.contains("a.jpg") && first.contains("b.jpg")
+        // Damaged notes are made again.
+        std.sys.write_text("$home/mem.tsv", "320\t240\t9\tabcd\tef\t1\t1\t1\t$home/a.jpg\n")?
+        assert find_similar(list, "$home/mem.tsv", "$home/x.png") == first
         for n in ["a", "b", "c", "bad"] { std.sys.Fs.remove("$home/$n.jpg")? }
         assert find_similar(list, "$home/mem.tsv", "$home/x.png") == first
     }
