@@ -26,6 +26,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         if bleedout.scan_cli() is .Some(code) { return code }
         if bleedout.undo_cli() is .Some(code) { return code }
         if bleedout.similar_cli() is .Some(code) { return code }
+        if bleedout.easy_cli() is .Some(code) { return code }
         let .Some(dir) = std.sys.Env.var("BLEEDOUT_HOME") else {
             std.sys.Stdio.eprintln("Set BLEEDOUT_HOME to a test folder first")
             return 1
@@ -44,7 +45,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
             let _ = r.with_window(ui.app.MAIN) { mut win => changed = bleedout.pump(p, mut s, mut l, mut win) }
             if changed || s.gore.moving() { r.invalidate(ui.app.MAIN) }
             let now = std.perf.now_ns()
-            if changed || bleedout.busy(s) || s.looking_for_copies || s.looking_alike || s.flying is .Some(_) || !s.gore.throws.is_empty() { calm = now }
+            if changed || bleedout.busy(s) || s.looking_for_copies || s.looking_alike || s.looking_easy || s.flying is .Some(_) || !s.gore.throws.is_empty() { calm = now }
             if now - calm < 700_000_000 { continue }
             let _ = r.with_window(ui.app.MAIN) { mut win => { let _ = win.screenshot("$dir/shot-$step.png") } }
             // The picture above leaves out what macOS draws. BLEEDOUT_SNAP photographs the real window, buttons included.

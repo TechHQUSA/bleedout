@@ -139,6 +139,17 @@ priv fn screens() -> Vec<State> {
     back.log = []
     back.screen = .Done
     out.push(move back)
+    // Easy cuts, before and after, with every kind of reason.
+    let simple = crowded()
+    for i in 0..12u64 { simple.items[i].verdict = .Undecided; simple.easy.push(Easy { path: simple.items[i].path.clone(), why: if i % 3 == 0 { .Unpacked } else if i % 3 == 1 { .Installed } else { .Unfinished }, with: "A folder with quite a long name that goes on and on", parts: ["/q/$i", "/q/x$i"] }) }
+    simple.rebuild_queue()
+    out.push(simple.clone())
+    on(mut simple, .Easy, mut c)
+    out.push(simple.clone())
+    on(mut simple, .MarkEasy { ix: simple.easy_rows[0] }, mut c)
+    out.push(simple.clone())
+    on(mut simple, .CutEasy, mut c)
+    out.push(move simple)
     // Similar photos, with a set that needs two rows, before and after cutting.
     let looks = crowded()
     for i in 0..looks.items.len() { looks.items[i].alike = if i < 11 { 1 } else { i / 3 }; looks.items[i].twin = 0; looks.items[i].pixels = 48_000_000; looks.items[i].crisp = i; looks.items[i].verdict = .Undecided }
@@ -190,7 +201,7 @@ test "nothing runs off the sides or bottom of the window" {
         for s0 in screens() {
             let s = s0.clone()
             let w = settled(mut s, size.0, size.1)
-            let scrolls = s.screen == .Review || s.screen == .Folders || s.screen == .Copies || s.screen == .Alike
+            let scrolls = s.screen == .Review || s.screen == .Folders || s.screen == .Copies || s.screen == .Alike || s.screen == .Easy
             for i in 0..w.slab.shown.id.len() {
                 let r = w.slab.shown.presented[i]
                 if r.w <= 0.0 { continue }

@@ -1,0 +1,113 @@
+/// Easy cuts: what counts as unpacked, installed or unfinished, and what must never be offered.
+namespace bleedout
+
+priv fn put(mut b: Vec<u8>, v: u64, n: u64) { for k in 0..n { b.push(((v >> (8 * k)) & 255).to_u8()) } }
+
+/// A zip with only the list at its end, which is all Bleedout reads. Packed on 2026-11-05.
+priv fn fake_zip(files: Vec<(str, u64)>, flag: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for _ in 0..10u64 { b.push(7) }
+    let from = b.len()
+    for f in files {
+        put(mut b, 0x02014b50, 4); put(mut b, 0, 4); put(mut b, flag, 2); put(mut b, 0, 4)
+        put(mut b, (46 << 9) | (11 << 5) | 5, 2); put(mut b, 0, 4); put(mut b, 1, 4); put(mut b, f.1, 4)
+        put(mut b, f.0.len(), 2); put(mut b, 0, 16)
+        for k in std.bytes.of_str(f.0) { b.push(k) }
+    }
+    let size = b.len() - from
+    put(mut b, 0x06054b50, 4); put(mut b, 0, 4); put(mut b, files.len(), 2); put(mut b, files.len(), 2); put(mut b, size, 4); put(mut b, from, 4); put(mut b, 0, 2)
+    b
+}
+
+priv fn dated(path: str, when: str) needs { std.sys.Process } {
+    let c = std.sys.command("/usr/bin/touch")
+    c.args = ["-t", when.clone(), path.clone()]
+    let _: Option<std.sys.Output> = try std.sys.Process.run(c)
+}
+
+test "the list in a zip is read, and strange zips are refused" {
+    let z = zip_list(fake_zip([("a/b.stl", 12), ("a/", 0), ("__MACOSX/a/._b.stl", 9), ("c.txt", 3)], 0)) ?? []
+    assert z.len() == 2 && z[0].name == "a/b.stl" && z[0].size == 12 && z[1].name == "c.txt"
+    assert zip_list(fake_zip([("a", 1)], 1)) is .None
+    assert zip_list(fake_zip([("../a", 1)], 0)) is .None && zip_list(fake_zip([("/etc/a", 1)], 0)) is .None
+    assert zip_list([]) is .None && zip_list(Vec.filled<u8>(70_000, 80)) is .None && zip_list(fake_zip([], 0)) is .None
+    let cut = fake_zip([("a", 1), ("b", 1)], 0)
+    assert zip_list(cut.slice(20, cut.len())) is .None
+}
+
+test "a zip counts as unpacked only when every file is there, the same size and not edited" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
+        let home = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        for d in ["whole/in", "part", "size", "edited", "again"] { std.sys.Fs.make_dir_all("$home/$d")? }
+        for f in ["whole/in/a.stl", "whole/b.txt", "part/b.txt", "size/b.txt", "edited/b.txt", "again/b.txt", "loose.txt"] { std.sys.write_text("$home/$f", "12345")?; dated("$home/$f", "202611051200") }
+        dated("$home/edited/b.txt", "202611201200")
+        std.sys.Fs.write("$home/whole.zip", fake_zip([("in/a.stl", 5), ("b.txt", 5)], 0))?
+        std.sys.Fs.write("$home/part.zip", fake_zip([("in/a.stl", 5), ("b.txt", 5)], 0))?
+        std.sys.Fs.write("$home/size.zip", fake_zip([("b.txt", 6)], 0))?
+        std.sys.Fs.write("$home/edited.zip", fake_zip([("b.txt", 5)], 0))?
+        std.sys.Fs.write("$home/again (1).zip", fake_zip([("b.txt", 5)], 0))?
+        std.sys.Fs.write("$home/side.zip", fake_zip([("loose.txt", 5)], 0))?
+        std.sys.write_text("$home/broken.zip", "not a zip")?
+        let list: str = ""
+        for n in ["whole", "part", "size", "edited", "again (1)", "side", "broken"] { list.push("9\t1\t1\t$home/$n.zip\n") }
+        let got = read_easy(find_easy(list, []))
+        let names: Vec<str> = []
+        for e in got { names.push(folder_name(e.path)) }
+        assert names == ["whole.zip", "again (1).zip", "side.zip"]
+        assert got[0].parts == ["$home/whole/in/a.stl", "$home/whole/b.txt"] && got[0].with == "whole" && got[1].with == "again"
+    }
+}
+
+test "an installer counts only when that very app is installed" {
+    let apps: Vec<str> = ["Blender", "Visual Studio Code", "GIMP", "Go2Shell"]
+    assert installed_app("blender-5.0.1-macos-arm64.dmg", apps) == "Blender"
+    assert installed_app("Visual Studio Code.dmg", apps) == "Visual Studio Code" && installed_app("gimp_3.0 (1).dmg", apps) == "GIMP"
+    assert installed_app("Blender Kit.dmg", apps) == "" && installed_app("installer.pkg", apps) == "" && installed_app("5.0.dmg", apps) == "" && installed_app("Go.pkg", apps) == ""
+}
+
+test "only downloads that stopped a week ago show up as unfinished" {
+    let day: i64 = 86_400_000_000_000
+    assert is_stale("a.zip.crdownload", 10 * day, 18 * day) && !is_stale("a.zip.crdownload", 10 * day, 16 * day)
+    assert !is_stale("a.zip", 10 * day, 99 * day) && !is_stale(".x.part", 10 * day, 99 * day)
+}
+
+priv fn easy_state() -> State {
+    let s = State {}
+    let rows: Vec<(str, u64)> = [("/d/a.zip", 90), ("/d/a/1.stl", 40), ("/d/a/2.stl", 50), ("/d/b.dmg", 200)]
+    for x in rows { s.items.push(Item { path: x.0.clone(), name: folder_name(x.0), size: x.1, mtime: 1_700_000_000_000_000_000, inode: x.1, source: .Folder }) }
+    s.easy = read_easy("unpacked\ta\t2\t/d/a.zip\n/d/a/1.stl\n/d/a/2.stl\ninstalled\tBlender\t0\t/d/b.dmg\nunfinished\t\t0\t/d/gone.part\n")
+    s.rebuild_queue()
+    s
+}
+
+test "the zip and its files are never both offered for cutting" {
+    let s = easy_state()
+    assert s.easy.len() == 3 && s.find_easy_cuts() == [3, 0]
+    assert s.easy_note(0) == "Unpacked already. All 2 files are in a" && s.easy_note(3) == "You have Blender installed"
+    // One of its files is cut, so the zip is worth keeping.
+    s.items[2].verdict = .Cut
+    assert s.find_easy_cuts() == [3]
+    s.items[2].verdict = .Undecided
+    s.items[0].verdict = .Cut
+    assert s.zip_note("/d/a/2.stl").contains("last copy") && s.zip_note("/d/b.dmg").is_empty()
+}
+
+test "cut all, take one back, and the quick button goes to what is left" {
+    let s = easy_state()
+    let c = ui.Cmds.new<Msg>()
+    s.items[1].twin = 4
+    s.items[2].twin = 4
+    assert s.quick().easy == 2 && s.quick().copies == 1
+    on(mut s, .Quick, mut c)
+    assert s.screen == .Easy
+    on(mut s, .CutEasy, mut c)
+    assert s.count(.Cut) == 2 && s.easy_rows.len() == 2 && s.quick().easy == 0
+    on(mut s, .Back, mut c)
+    on(mut s, .Quick, mut c)
+    assert s.screen == .Copies
+    on(mut s, .Easy, mut c)
+    on(mut s, .MarkEasy { ix: 3 }, mut c)
+    assert s.screen == .Easy && s.count(.Cut) == 1 && s.easy_left(s.easy_rows) == 1
+}

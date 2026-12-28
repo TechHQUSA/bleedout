@@ -1,0 +1,233 @@
+/// Files that are almost surely safe to cut: zips you already unpacked, installers of apps you have, and downloads that
+/// never finished. Bleedout only points them out. You still cut each one yourself.
+/// Runs in its own process (`Bleedout --easy`), because reading zips on a network drive takes seconds.
+namespace bleedout
+
+@derive(Copy, Eq)
+pub enum Why { Unpacked, Installed, Unfinished }
+
+/// One find. `parts` are the unpacked files that make the zip unnecessary.
+pub struct Easy { pub path: str, pub why: Why, pub with: str, pub parts: Vec<str> = [] }
+
+/// One file in a zip, with the date it had when it was packed, as days since 1980.
+pub struct Packed { pub name: str, pub size: u64, pub day: u64 }
+
+/// A download that stopped this long ago won't go on.
+const STALE_NS: i64 = 604_800_000_000_000
+
+pub fn is_unfinished(name: str) -> bool {
+    let e = ext_of(name)
+    e == "crdownload" || e == "part" || e == "partial" || e == "opdownload"
+}
+
+pub fn is_stale(name: str, mtime: i64, now: i64) -> bool { !name.starts_with(".") && is_unfinished(name) && mtime > 0 && now - mtime > STALE_NS }
+
+pub fn is_installer(name: str) -> bool { let e = ext_of(name); e == "dmg" || e == "pkg" || e == "mpkg" || e == "xip" }
+
+/// The files in a zip, from the list at its end. `.None` when the list can't be trusted: damaged, too big or encrypted.
+pub fn zip_list(b: [u8]) -> Option<Vec<Packed>> {
+    if b.len() < 22 { return .None }
+    let at = b.len() - 22
+    let stop = if b.len() > 65_557 { b.len() - 65_557 } else { 0 }
+    while std.bytes.load_u32_le(b, at) != 0x06054b50 { if at == stop { return .None }; at -= 1 }
+    let count = std.bytes.load_u32_le(b, at + 8) >> 16
+    let size = std.bytes.load_u32_le(b, at + 12).to_u64()
+    let from = std.bytes.load_u32_le(b, at + 16).to_u64()
+    if count == 0xffff || from == 0xffff_ffff || from + size > at { return .None }
+    let out: Vec<Packed> = []
+    let p = from
+    for _ in 0..count {
+        if p + 46 > at || std.bytes.load_u32_le(b, p) != 0x02014b50 { return .None }
+        // An encrypted zip may hold more than what was unpacked.
+        if std.bytes.load_u32_le(b, p + 8) & 1 == 1 { return .None }
+        let day = std.bytes.load_u32_le(b, p + 12) >> 16
+        let bytes = std.bytes.load_u32_le(b, p + 24)
+        let sizes = std.bytes.load_u32_le(b, p + 28)
+        let note = (std.bytes.load_u32_le(b, p + 32) & 0xffff).to_u64()
+        let n = (sizes & 0xffff).to_u64()
+        let extra = (sizes >> 16).to_u64()
+        if p + 46 + n > at || bytes == 0xffff_ffff { return .None }
+        let raw: Vec<u8> = []
+        for k in 0..n { raw.push(b[p + 46 + k]) }
+        let name = std.text.from_utf8(raw) catch { _ => return .None }
+        p += 46 + n + extra + note
+        if name.ends_with("/") || name.starts_with("__MACOSX/") || name.ends_with(".DS_Store") { continue }
+        // A name that points outside its folder can't be checked.
+        if name.starts_with("/") || name.contains("..") || name.contains("\n") || name.contains("\\") { return .None }
+        out.push(Packed { name: name.clone(), size: bytes.to_u64(), day: days_since_1980(day) })
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn days_since_1980(d: u32) -> u64 { ((d >> 9) * 372 + ((d >> 5) & 15) * 31 + (d & 31)).to_u64() }
+
+priv fn day_of(ns: i64) -> u64 {
+    let d = std.time.utc(std.time.Timestamp { ns }).date
+    if d.year < 1980 { 0 } else { (d.year.to_u64() - 1980) * 372 + d.month.to_u64() * 31 + d.day.to_u64() }
+}
+
+/// The unpacked files, when every file in the zip is in `dir` with the same size and wasn't changed after packing.
+priv fn unpacked_in(dir: str, all: Vec<Packed>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for f in all {
+        let path = std.path.join(dir, f.name)
+        let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return [] }
+        // Time zones can shift the date by a day. Later than that means you edited the file, so the zip has the original.
+        if !(st.kind is .File) || st.len != f.size || day_of(st.modified.ns) > f.day + 1 { return [] }
+        out.push(path)
+    }
+    out
+}
+
+/// "Blender" from "blender-5.0.1-macos-arm64.dmg".
+pub fn app_word(name: str) -> str {
+    let out: str = ""
+    for w in split_words(std.text.lower(stem_of(name))) {
+        if w[0..1] >= "0" && w[0..1] <= "9" { break }
+        if "|v|mac|macos|osx|darwin|arm|arm64|aarch64|x64|x86|universal|intel|apple|silicon|installer|setup|latest|stable|release|for|".contains("|$w|") { break }
+        out.push(w)
+    }
+    out
+}
+
+/// Runs of letters and digits.
+priv fn split_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: str = ""
+    for i in 0..text.len() {
+        if !text.is_char_boundary(i) || !text.is_char_boundary(i + 1) { continue }
+        let c = text[i..i + 1]
+        if (c >= "a" && c <= "z") || (c >= "0" && c <= "9") { cur.push(c) } else if !cur.is_empty() { out.push(cur.clone()); cur = "" }
+    }
+    if !cur.is_empty() { out.push(cur) }
+    out
+}
+
+/// The app this installer is for, if it is one of `apps`.
+pub fn installed_app(name: str, apps: Vec<str>) -> str {
+    let want = app_word(name)
+    if want.len() < 3 { return "" }
+    for a in apps {
+        let have: str = ""
+        for w in split_words(std.text.lower(a)) { have.push(w) }
+        if have == want { return a.clone() }
+    }
+    ""
+}
+
+priv fn apps_here(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for d in ["/Applications", "/Applications/Utilities", "$home/Applications"] {
+        for e in std.sys.Fs.list(d) catch { std.sys.IoError { .. } => continue } { if e.name.ends_with(".app") { out.push(stem_of(e.name)) } }
+    }
+    out
+}
+
+/// Checks a list of files (size, date, inode, path). Each find is one line: the reason, its detail, how many parts there
+/// are, and the path. The parts follow, one on each line.
+pub fn find_easy(list: str, apps: Vec<str>) -> str needs { std.sys.Fs } {
+    let out: str = ""
+    for line in list.lines() {
+        let path = saved_path(line)
+        let name = folder_name(path)
+        if is_unfinished(name) { out.push("unfinished\t\t0\t$path\n") }
+        else if is_installer(name) {
+            let app = installed_app(name, apps)
+            if !app.is_empty() { out.push("installed\t$app\t0\t$path\n") }
+        } else if ext_of(name) == "zip" {
+            let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => continue }
+            let all = zip_list(map.view_of())
+            let _ = try map.close()
+            let .Some(files) = all else { continue }
+            let dir = parent_of(path)
+            let stem = stem_of(name)
+            // "part (1).zip" was unpacked to "part".
+            let short = if stem.ends_with(")") { stem[0..stem.find(" (") catch { NotFound {} => stem.len() }].clone() } else { stem.clone() }
+            for base in ["$dir/$stem", "$dir/$short", dir] {
+                let parts = unpacked_in(base, files)
+                if parts.is_empty() { continue }
+                out.push("unpacked\t${std.text.replace(folder_name(base), "\t", " ")}\t${parts.len()}\t$path\n")
+                for x in parts { out.push("$x\n") }
+                break
+            }
+        }
+    }
+    out
+}
+
+pub fn read_easy(text: str) -> Vec<Easy> {
+    let out: Vec<Easy> = []
+    let l = text.lines()
+    let i: u64 = 0
+    while i < l.len() {
+        let f = l[i].split("\t")
+        i += 1
+        if f.len() < 4 { continue }
+        let n = std.num.parse_u64(f[2]) ?? 0
+        let why = if f[0] == "unpacked" { Why.Unpacked } else if f[0] == "installed" { Why.Installed } else { Why.Unfinished }
+        let e = Easy { path: saved_path(l[i - 1]), why, with: f[1].clone() }
+        for _ in 0..n { if i < l.len() { e.parts.push(l[i].clone()); i += 1 } }
+        if e.parts.len() == n { out.push(move e) }
+    }
+    out
+}
+
+/// `Bleedout --easy LIST OUT`. Returns `.None` when these arguments are not for this.
+pub fn easy_cli() -> Option<u8> needs { std.sys.Env, std.sys.Fs } {
+    let a = std.os.args()
+    if a.len() != 3 || a[0] != "--easy" { return .None }
+    let text = find_easy(std.sys.Fs.read_text(a[1]) ?? "", apps_here(std.sys.Env.var("HOME") ?? "/"))
+    if (try std.sys.write_text(a[2], text)).is_ok() { .Some(0) } else { .Some(1) }
+}
+
+/// Files worth checking.
+pub fn State.easy_list(s: State) -> str {
+    let out: str = ""
+    for it in s.items {
+        if it.gone || it.leaving || it.path.contains("\n") { continue }
+        if is_unfinished(it.name) || is_installer(it.name) || ext_of(it.name) == "zip" { out.push("${it.size}\t${it.mtime}\t${it.inode}\t${it.path}\n") }
+    }
+    out
+}
+
+/// Item numbers of the finds, biggest first. A zip is left out as soon as one of its unpacked files is cut, because then
+/// the zip is what you have left.
+pub fn State.find_easy_cuts(s: State) -> Vec<u64> {
+    if s.easy.is_empty() { return [] }
+    let at: Map<str, u64> = Map.new()
+    for i in 0..s.items.len() { if !s.items[i].gone && !s.items[i].leaving { at.insert(s.items[i].path.clone(), i) } }
+    let out: Vec<u64> = []
+    let size: Map<u64, u64> = Map.new()
+    for e in s.easy {
+        let .Some(i) = at.lookup(e.path) else { continue }
+        let whole = true
+        for x in e.parts { if at.lookup(x) is .Some(k) && s.items[k].verdict == .Cut { whole = false; break } }
+        if whole || s.items[i].verdict == .Cut { out.push(i); size.insert(i, s.items[i].size) }
+    }
+    out.sort_by { a, b => (size.lookup(b) ?? 0).cmp(size.lookup(a) ?? 0) }
+    out
+}
+
+pub fn State.easy_left(s: State, all: Vec<u64>) -> u64 { let n: u64 = 0; for i in all { if s.items[i].verdict != .Cut { n += 1 } }; n }
+
+/// Why this file is on the list, in one line.
+pub fn State.easy_note(s: State, ix: u64) -> str {
+    for e in s.easy {
+        if e.path != s.items[ix].path { continue }
+        return match e.why {
+            .Unpacked => "Unpacked already. ${if e.parts.len() == 1 { "Its file is" } else { "All ${e.parts.len()} files are" }} in ${shorten(e.with, 30)}"
+            .Installed => "You have ${shorten(e.with, 30)} installed"
+            .Unfinished => "This download stopped on ${std.time.format_date(std.time.utc(std.time.Timestamp { ns: s.items[ix].mtime }).date)} and never finished"
+        }
+    }
+    ""
+}
+
+/// A warning on an unpacked file when you cut the zip it came from.
+pub fn State.zip_note(s: State, path: str) -> str {
+    for e in s.easy {
+        if e.parts.is_empty() || !e.parts.contains(path) { continue }
+        for it in s.items { if it.path == e.path && it.verdict == .Cut { return "You cut ${shorten(it.name, 34)}, so these files are the last copy" } }
+    }
+    ""
+}

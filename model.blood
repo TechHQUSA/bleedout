@@ -15,7 +15,7 @@ pub enum Filter { All, Screenshots, Downloads, Folders }
 pub enum Order { Biggest, Oldest, Newest }
 
 @derive(Copy, Eq)
-pub enum Screen { Swipe, Review, Folders, Copies, Alike, Finishing, Done, Undoing }
+pub enum Screen { Swipe, Review, Folders, Copies, Alike, Easy, Finishing, Done, Undoing }
 
 pub struct Item {
     pub path: str
@@ -185,6 +185,11 @@ pub struct State {
     pub review: Vec<u64> = []
     pub copies: Vec<CopyGroup> = []
     pub looking_for_copies: bool = false
+    /// Finds of the last search, and the ones on the Easy cuts screen. That list is fixed while the screen is open.
+    pub easy: Vec<Easy> = []
+    pub easy_rows: Vec<u64> = []
+    pub looking_easy: bool = false
+    pub easy_answer: str = ""
     pub alike: Vec<AlikeGroup> = []
     pub looking_alike: bool = false
     pub alike_answer: str = ""
@@ -250,6 +255,10 @@ pub enum Msg {
     KeepThis { group: u64, ix: u64 }
     MarkCopy { group: u64, ix: u64 }
     CutCopies
+    Quick
+    Easy
+    MarkEasy { ix: u64 }
+    CutEasy
     Alike
     MarkAlike { ix: u64 }
     CutOthers { group: u64 }
@@ -596,6 +605,17 @@ pub fn State.find_alike(s: State) -> Vec<AlikeGroup> {
     }
     out.sort_by { a, b => b.all.len().cmp(a.all.len()) }
     out
+}
+
+/// What is still open on each of the three quick lists.
+@derive(Copy)
+pub struct Quick { pub easy: u64 = 0, pub copies: u64 = 0, pub alike: u64 = 0, pub any: bool = false }
+
+pub fn State.quick(s: State) -> Quick {
+    let e = s.find_easy_cuts()
+    let c = s.find_copies()
+    let a = s.find_alike()
+    Quick { easy: s.easy_left(e), copies: s.unmarked(c), alike: s.alike_left(a), any: !e.is_empty() || !c.is_empty() || !a.is_empty() }
 }
 
 /// Sets where more than one photo is still there.
@@ -1081,6 +1101,28 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .MarkCopy { group, ix } => if group < s.copies.len() && s.copies[group].extra.contains(ix) {
             s.items[ix].verdict = if s.items[ix].verdict == .Cut { Verdict.Undecided } else { Verdict.Cut }
+            s.history = []
+            s.unsaved = true
+        }
+        // The first list that still has something to do, else the first one with anything in it.
+        .Quick => {
+            let q = s.quick()
+            let to = if q.easy > 0 { Msg.Easy } else if q.copies > 0 { Msg.Copies } else if q.alike > 0 { Msg.Alike }
+                else if !s.find_easy_cuts().is_empty() { Msg.Easy } else if !s.find_copies().is_empty() { Msg.Copies } else { Msg.Alike }
+            on(mut s, move to, mut cmds)
+        }
+        .Easy => {
+            s.easy_rows = s.find_easy_cuts()
+            if !s.easy_rows.is_empty() { s.flying = .None; s.screen = .Easy }
+        }
+        .MarkEasy { ix } => if s.screen == .Easy && s.easy_rows.contains(ix) {
+            s.items[ix].verdict = if s.items[ix].verdict == .Cut { Verdict.Undecided } else { Verdict.Cut }
+            s.history = []
+            s.unsaved = true
+        }
+        .CutEasy => if s.screen == .Easy {
+            s.gore.fling(-1.0, true)
+            for i in s.easy_rows { s.items[i].verdict = .Cut }
             s.history = []
             s.unsaved = true
         }

@@ -118,7 +118,8 @@ priv fn card(s: State, ix: u64, live: bool, w: f32, h: f32, mut v: ui.View<Msg>)
     if ix < PACK { file_card(s, ix, live, w, h, shell, matte, mut v); return }
     let n = s.files_of(ix).len()
     let path = s.packs[ix - PACK].path.clone()
-    let note = moves_note(s, ix)
+    let zip = s.zip_note(s.items[s.files_of(ix)[0]].path)
+    let note = if zip.is_empty() { moves_note(s, ix) } else { zip }
     v.col("slot$ix", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
         v.col("card", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: shell }) { mut v =>
             v.stack("face", ui.Box { h: .Fill, style: matte }) { mut v =>
@@ -146,7 +147,7 @@ priv fn file_card(s: State, ix: u64, live: bool, w: f32, h: f32, shell: ui.Style
         v.col("card", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: shell }) { mut v =>
             v.stack("face", ui.Box { h: .Fill, style: matte }) { mut v =>
                 v.col("mid", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                    face_of(s, s.pics, ix, w - 32.0, h - if naming { 146.0 } else if s.copy_note(ix).is_empty() { 112.0 } else { 134.0 }, 128.0, mut v)
+                    face_of(s, s.pics, ix, w - 32.0, h - if naming { 146.0 } else if card_note(s, ix).is_empty() { 112.0 } else { 134.0 }, 128.0, mut v)
                 }
                 if live { stamps(s, if dest.is_empty() { "Keep" } else { "Move to ${shorten(folder_name(dest), 24)}" }, "Cut", mut v) }
             }
@@ -165,7 +166,7 @@ priv fn file_card(s: State, ix: u64, live: bool, w: f32, h: f32, shell: ui.Style
                 }
                 let place = place_name(it)
                 v.text("meta", if dest.is_empty() { "${human(it.size)}   $place   ${day(it.mtime)}" } else { "${human(it.size)}   $place   ${day(it.mtime)}   Keep moves it to ${folder_name(dest)}" }, v.style(type_style(13.0, ui.FACE_REGULAR, SOFT)))
-                let note = s.copy_note(ix)
+                let note = card_note(s, ix)
                 if !note.is_empty() { v.text("copy", note, v.style(type_style(13.0, ui.FACE_MEDIUM, BONE))) }
             }
         }
@@ -173,6 +174,14 @@ priv fn file_card(s: State, ix: u64, live: bool, w: f32, h: f32, shell: ui.Style
             hands(mut v)
         }
     }
+}
+
+/// The most useful thing to know about this file, or "".
+priv fn card_note(s: State, ix: u64) -> str {
+    let zip = s.zip_note(s.items[ix].path)
+    if !zip.is_empty() { return zip }
+    let copy = s.copy_note(ix)
+    if copy.is_empty() { s.easy_note(ix) } else { copy }
 }
 
 priv fn day(ns: i64) -> str { std.time.format_date(std.time.utc(std.time.Timestamp { ns }).date) }
@@ -208,12 +217,10 @@ priv fn draw_swipe(s: State, mut v: ui.View<Msg>) {
     v.row("top", ui.Box { h: .Fixed { pt: 52.0 }, align: .Center, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
         v.row("start", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
             v.text("left", "${s.left()} left, ${human(s.left_bytes())}", v.style(type_style(14.0, ui.FACE_MEDIUM, TEXT)))
-            let groups = s.find_copies()
-            let extra = s.unmarked(groups)
-            let alike = if extra == 0 { s.alike_left(s.find_alike()) } else { 0 }
-            if alike > 0 { v.button_styled("alike", if alike == 1 { "1 similar set" } else { "$alike similar sets" }, v.style(button_style(LINE, LINE_HI)), .Alike) }
-            else if extra == 0 && !groups.is_empty() { v.button_styled("copies", "✓ Duplicates", v.style(button_style(WOUND, LINE_HI)), .Copies) }
-            if extra > 0 { v.button_styled("copies", if extra == 1 { "1 duplicate" } else { "$extra duplicates" }, v.style(button_style(LINE, LINE_HI)), .Copies) }
+            let q = s.quick()
+            let n = q.easy + q.copies + q.alike
+            if n > 0 { v.button_styled("quick", "$n quick cuts", v.style(button_style(LINE, LINE_HI)), .Quick) }
+            else if q.any { v.button_styled("quick", "✓ Quick cuts", v.style(button_style(WOUND, LINE_HI)), .Quick) }
         }
         v.row("filters", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
             filter_button(mut v, s, "all", "All", .All)
@@ -404,11 +411,11 @@ priv fn draw_copies(s: State, mut v: ui.View<Msg>) {
         }
         v.row("acts", ui.Box { w: .Hug, gap: 10.0 }) { mut v =>
             v.button_styled("back", "Back", v.style(button_style(LINE, LINE_HI)), .Back)
-            if n < all && s.alike_left(s.find_alike()) > 0 { v.button_styled("alike", "Similar photos", v.style(button_style(LINE, LINE_HI)), .Alike) }
             if n < all { v.button_styled("review", "Review ${files(s.count(.Cut) + s.moves())}", v.style(if n == 0 { button_style(RED, RED_HI) } else { button_style(LINE, LINE_HI) }), .Review) }
             if n > 0 { v.button_styled("cut", if n == 1 { "Cut the last copy" } else { "Cut all $n" }, v.style(button_style(RED, RED_HI)), .CutCopies) }
         }
     }
+    tabs(s, mut v)
     let wide = ((v.width() - 740.0) / 7.8).to_u64()
     v.scroll("groups", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.xy(22.0, 8.0) }) { mut v =>
         for g in 0..s.copies.len() {
@@ -425,6 +432,68 @@ priv fn draw_copies(s: State, mut v: ui.View<Msg>) {
                 }
                 v.row("size", ui.Box { w: .Fixed { pt: 72.0 }, justify: .End }) { mut v =>
                     v.text("bytes", human(s.items[keep].size), v.style(type_style(13.0, ui.FACE_REGULAR, SOFT)))
+                }
+            }
+        }
+    }
+    v.key(.Escape, ui.Mods {}, .Back)
+}
+
+/// Switches between the quick lists. A tick means nothing is left to do there.
+priv fn tabs(s: State, mut v: ui.View<Msg>) {
+    let q = s.quick()
+    let list: Vec<(str, str, u64, bool, bool)> = [
+        ("easy", "Easy cuts", q.easy, !s.find_easy_cuts().is_empty(), s.screen == .Easy)
+        ("copies", "Duplicates", q.copies, !s.find_copies().is_empty(), s.screen == .Copies)
+        ("alike", "Similar photos", q.alike, !s.find_alike().is_empty(), s.screen == .Alike)
+    ]
+    v.row("tabs", ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, gap: 4.0, pad: ui.Insets { left: 22.0, top: 0.0, right: 22.0, bottom: 8.0 } }) { mut v =>
+        for t in list {
+            if !t.3 && !t.4 { continue }
+            let st = ui.Style {
+                bg: .Some(if t.4 { rgb(LINE) } else { ui.Color.clear() }), hover_bg: .Some(rgb(LINE)), radius: 7.0
+                pad: ui.Insets.xy(12.0, 6.0), color: .Some(rgb(if t.4 { TEXT } else { SOFT })), font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+            }
+            v.button_styled(t.0, if t.2 == 0 { "✓ ${t.1}" } else { "${t.1}  ${t.2}" }, v.style(st), if t.0 == "easy" { Msg.Easy } else if t.0 == "copies" { Msg.Copies } else { Msg.Alike })
+        }
+    }
+}
+
+priv fn draw_easy(s: State, mut v: ui.View<Msg>) {
+    let left = s.easy_left(s.easy_rows)
+    let bytes: u64 = 0
+    for i in s.easy_rows { bytes += s.items[i].size }
+    let cuts = s.count(.Cut) + s.moves()
+    v.row("top", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 22.0, top: 4.0, right: 22.0, bottom: 14.0 } }) { mut v =>
+        v.col("words", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+            v.text("h", if left == 0 { "All done, ${human(bytes)} marked" } else { "${files(left)} you probably don't need" }, v.style(type_style(18.0, ui.FACE_SEMIBOLD, TEXT)))
+            v.text("p", "Marked files go to the Trash after you review them.", v.style(type_style(13.0, ui.FACE_REGULAR, SOFT)))
+        }
+        v.row("acts", ui.Box { w: .Hug, gap: 10.0 }) { mut v =>
+            v.button_styled("back", "Back", v.style(button_style(LINE, LINE_HI)), .Back)
+            if cuts > 0 { v.button_styled("review", "Review ${files(cuts)}", v.style(if left == 0 { button_style(RED, RED_HI) } else { button_style(LINE, LINE_HI) }), .Review) }
+            if left > 0 { v.button_styled("cut", if left == 1 { "Cut it" } else { "Cut all $left" }, v.style(button_style(RED, RED_HI)), .CutEasy) }
+        }
+    }
+    tabs(s, mut v)
+    let wide = ((v.width() - 420.0) / 8.2).to_u64()
+    v.scroll("rows", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(22.0, 8.0) }) { mut v =>
+        for ix in s.easy_rows {
+            let it = s.items[ix]
+            let cut = it.verdict == .Cut
+            let st = v.style(ui.Style { bg: .Some(rgb(if cut { WOUND } else { CARD })), border_w: 1.0, border: .Some(rgb(if cut { RED } else { LINE })), radius: 10.0, pad: ui.Insets.xy(14.0, 8.0) })
+            v.row("e$ix", ui.Box { h: .Fixed { pt: 64.0 }, align: .Center, gap: 14.0, style: st }) { mut v =>
+                v.icon("icon", it.path, ui.Size { w: 40.0, h: 40.0 }, ui.IconSpec { kind: .File, tint: .Native { alpha: if cut { 0.6 } else { 1.0 } } })
+                v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                    v.text("n", shorten(it.name, wide), v.style(type_style(14.0, ui.FACE_SEMIBOLD, TEXT)))
+                    v.text("why", s.easy_note(ix), v.style(type_style(12.0, ui.FACE_REGULAR, if cut { SOFT } else { BONE })))
+                }
+                v.row("size", ui.Box { w: .Fixed { pt: 84.0 }, justify: .End }) { mut v => v.text("b", human(it.size), v.style(type_style(13.0, ui.FACE_REGULAR, SOFT))) }
+                v.row("act", ui.Box { w: .Fixed { pt: 130.0 }, align: .Center, justify: .End, gap: 10.0 }) { mut v =>
+                    if cut {
+                        v.text("done", "✓ Cut", v.style(type_style(12.0, ui.FACE_BOLD, RED_TEXT)))
+                        v.button_styled("mark", "Undo", v.style(small_button(LINE, LINE_HI)), .MarkEasy { ix })
+                    } else { v.button_styled("mark", "Cut", v.style(small_button(RED, RED_HI)), .MarkEasy { ix }) }
                 }
             }
         }
@@ -466,6 +535,7 @@ priv fn draw_alike(s: State, mut v: ui.View<Msg>) {
             if cuts > 0 { v.button_styled("review", "Review ${files(cuts)}", v.style(if left == 0 { button_style(RED, RED_HI) } else { button_style(LINE, LINE_HI) }), .Review) }
         }
     }
+    tabs(s, mut v)
     let cols = std.num.max<u64>(1, ((v.width() - 44.0 - 24.0 - 150.0 + 12.0) / (SHOT + 12.0)).to_u64())
     v.scroll("sets", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(22.0, 8.0) }) { mut v =>
         for g in 0..s.alike.len() {
@@ -711,6 +781,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 .Folders => draw_folders(s, mut v)
                 .Copies => draw_copies(s, mut v)
                 .Alike => draw_alike(s, mut v)
+                .Easy => draw_easy(s, mut v)
                 .Finishing | .Done | .Undoing => draw_done(s, mut v)
             }
         }

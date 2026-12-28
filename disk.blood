@@ -44,13 +44,15 @@ pub fn clear_previews(dir: str) needs { std.sys.Fs } {
     if there { let _ = try std.sys.Fs.remove_tree(dir) }
 }
 
-priv fn scan_dir(mut out: Vec<Item>, dir: str, only_screenshots: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn scan_dir(mut out: Vec<Item>, dir: str, only_screenshots: bool, now: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
     for e in std.sys.Fs.list(dir)? {
-        if !(e.kind is .File) || e.hidden || !is_candidate(e.name) { continue }
+        if !(e.kind is .File) || e.hidden || !(is_candidate(e.name) || is_unfinished(e.name)) { continue }
         let shot = is_screenshot(e.name)
         if only_screenshots && !shot { continue }
         let path = std.path.join(dir, e.name)
         let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        // An old download that never finished shows up. One that may still be running doesn't.
+        if is_unfinished(e.name) && !is_stale(e.name, st.modified.ns, now) { continue }
         out.push(Item {
             path, name: e.name.clone(), size: st.len, mtime: st.modified.ns, inode: st.inode
             source: if shot { .Screenshots } else { .Downloads }
@@ -59,20 +61,21 @@ priv fn scan_dir(mut out: Vec<Item>, dir: str, only_screenshots: bool) needs { s
 }
 
 /// Loose files in Downloads, plus screenshots on the Desktop. Folders and other Desktop files stay out.
-pub fn load(p: Places) -> State needs { std.sys.Fs } {
+pub fn load(p: Places) -> State needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
     let s = State {}
     s.downloads = "${p.home}/Downloads"
     // Folders that could be read. Saved choices for the others wait, so nothing is forgotten.
     let read: Vec<str> = ["${p.home}/Downloads"]
     let read_shots: Vec<str> = ["${p.home}/Desktop"]
-    scan_dir(mut s.items, "${p.home}/Downloads", false) catch {
+    scan_dir(mut s.items, "${p.home}/Downloads", false, now) catch {
         std.sys.IoError { .. } => { read = []; s.problem = "Bleedout can't read Downloads. Allow it in System Settings > Privacy & Security > Files and Folders, then open Bleedout again." }
     }
-    scan_dir(mut s.items, "${p.home}/Desktop", true) catch {
+    scan_dir(mut s.items, "${p.home}/Desktop", true, now) catch {
         std.sys.IoError { .. } => { read_shots = []; if s.problem.is_empty() { s.problem = "Bleedout can't read the Desktop. Allow it in System Settings > Privacy & Security > Files and Folders, then open Bleedout again." } }
     }
     let extra = "${p.home}/Pictures/Screenshots"
-    if std.sys.Fs.exists(extra) ?? false { if (try scan_dir(mut s.items, extra, true)).is_ok() { read_shots.push(extra) } }
+    if std.sys.Fs.exists(extra) ?? false { if (try scan_dir(mut s.items, extra, true, now)).is_ok() { read_shots.push(extra) } }
     let saved = std.sys.Fs.read_text("${p.data}/decisions.tsv") ?? ""
     s.plans = read_plans(std.sys.Fs.read_text("${p.data}/plans.tsv") ?? "")
     restore(mut s, saved)
@@ -183,7 +186,7 @@ const SCAN_SH: str = r#"( if /usr/bin/perl -e 'alarm 150; exec @ARGV' "$1" --sca
 /// Reads added folders in the background, because a network folder can take seconds. Returns true when one arrived.
 /// Nothing arrives while you review or finish: a file must not join a list you have already checked.
 pub fn spot_step(p: Places, mut s: State) -> bool needs { std.sys.Fs, std.sys.Process } {
-    if !s.reading() || s.screen == .Review || s.screen == .Finishing || s.screen == .Undoing || s.screen == .Copies || s.screen == .Alike || s.renaming { return false }
+    if !s.reading() || s.screen == .Review || s.screen == .Finishing || s.screen == .Undoing || s.screen == .Copies || s.screen == .Alike || s.screen == .Easy || s.renaming { return false }
     let changed = false
     for i in 0..s.spots.len() {
         if s.spots[i].reach != .Reading { continue }
@@ -269,6 +272,23 @@ pub fn start_alike(p: Places, mut s: State) -> bool needs { std.sys.Fs, std.sys.
     s.alike_answer = next_answer(p, mut s, "alike")
     if list.lines().len() < 2 || !(try std.sys.write_text("${s.alike_answer}.list", list)).is_ok() { return false }
     let _ = background(["-c", r#"( if /usr/bin/perl -e 'alarm 600; exec @ARGV' "$1" --similar "$2.list" "$2.part" "$3"; then mv "$2.part" "$2"; else : > "$2.none"; fi ) </dev/null >/dev/null 2>&1 &"#, "sh", p.exe.clone(), s.alike_answer.clone(), "${parent_of(p.previews)}/photos.tsv"])
+    true
+}
+
+/// Starts looking for files that are easy to cut.
+pub fn start_easy(p: Places, mut s: State) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let list = s.easy_list()
+    s.easy = []
+    s.easy_answer = next_answer(p, mut s, "easy")
+    if list.is_empty() || !(try std.sys.write_text("${s.easy_answer}.list", list)).is_ok() { return false }
+    let _ = background(["-c", r#"( if /usr/bin/perl -e 'alarm 300; exec @ARGV' "$1" --easy "$2.list" "$2.part"; then mv "$2.part" "$2"; else : > "$2.none"; fi ) </dev/null >/dev/null 2>&1 &"#, "sh", p.exe.clone(), s.easy_answer.clone()])
+    true
+}
+
+pub fn take_easy(mut s: State) -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists("${s.easy_answer}.none") ?? false { return true }
+    if !(std.sys.Fs.exists(s.easy_answer) ?? false) { return false }
+    s.easy = read_easy(std.sys.Fs.read_text(s.easy_answer) ?? "")
     true
 }
 
@@ -696,7 +716,7 @@ pub fn start_undo(p: Places, mut s: State) needs { std.sys.Fs, std.sys.Process }
 
 /// Picks up the undo's answer and reads the folders again. Returns true when it was there.
 /// Files come back with the choice they had, so Review shows them again before anything else happens.
-pub fn take_undo(p: Places, mut s: State) -> bool needs { std.sys.Fs } {
+pub fn take_undo(p: Places, mut s: State) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if s.undo_answer.is_empty() || !(std.sys.Fs.exists(s.undo_answer) ?? false) { return false }
     let text = std.sys.Fs.read_text(s.undo_answer) ?? ""
     let cut = text.find("\n") catch { NotFound {} => 0 }
@@ -748,6 +768,7 @@ pub fn finish(mut s: State) {
     s.review = []
     s.copies = []
     s.alike = []
+    s.easy_rows = []
     s.packs = []
     s.unsaved = true
     s.rebuild_queue()
