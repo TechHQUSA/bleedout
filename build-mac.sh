@@ -24,7 +24,7 @@ cat > "$app/Contents/Info.plist" <<'P'
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSDownloadsFolderUsageDescription</key><string>Bleedout shows your downloads so you can keep or cut them.</string>
-<key>NSNetworkVolumesUsageDescription</key><string>Bleedout moves the files you keep to the folders you chose, such as your 3D Prints share.</string>
+<key>NSNetworkVolumesUsageDescription</key><string>Bleedout moves the files you keep to the folders you chose, even when those are on a network drive.</string>
 <key>NSDesktopFolderUsageDescription</key><string>Bleedout shows the screenshots on your Desktop so you can keep or cut them.</string>
 </dict></plist>
 P
