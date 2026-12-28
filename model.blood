@@ -1,0 +1,630 @@
+/// Cull's rules: which files show up, what a swipe does, and how to undo it. No file access here.
+namespace cull
+
+@derive(Copy, Eq)
+pub enum Verdict { Undecided, Keep, Cut }
+
+@derive(Copy, Eq)
+pub enum Source { Downloads, Screenshots }
+
+@derive(Copy, Eq)
+pub enum Filter { All, Screenshots, Downloads }
+
+@derive(Copy, Eq)
+pub enum Screen { Swipe, Review, Folders, Copies, Finishing, Done }
+
+pub struct Item {
+    pub path: str
+    pub name: str
+    pub size: u64
+    pub mtime: i64
+    pub inode: u64
+    pub source: Source
+    pub verdict: Verdict = .Undecided
+    /// Already in the Trash or moved to its folder.
+    pub gone: bool = false
+    /// Being copied to its folder right now, so nothing else may touch it.
+    pub leaving: bool = false
+    /// Files with the same number have identical contents. 0 means no other copy.
+    pub twin: u64 = 0
+}
+
+/// Identical files that are still around. `keep` stays, the rest can be cut together.
+pub struct CopyGroup { pub keep: u64, pub extra: Vec<u64> }
+
+/// Where kept files of one type go. `key` is an extension, `screenshot`, or `other`.
+@derive(Eq)
+pub struct Rule { pub key: str, pub dest: str }
+
+/// One row on the Folders screen.
+pub struct TypeRow { pub key: str, pub count: u64, pub bytes: u64 }
+
+/// A preview on the GPU. `failed` means macOS has no picture for this file, so the icon shows.
+@derive(Copy)
+pub struct Pic {
+    pub ix: u64
+    pub image: ui.ImageId
+    pub w: f32
+    pub h: f32
+    pub failed: bool = false
+}
+
+/// Things the user asked for that touch the disk. The main loop does them.
+@derive(Copy, Eq)
+pub enum Job { Look { ix: u64 }, OpenTrash, Pick { slot: u64 } }
+
+pub struct Move { pub item: Item, pub dest: str }
+
+/// One file on its way. `status` is the file its background script answers in.
+pub struct Lane { pub job: Move, pub status: str, pub trashing: bool = false }
+
+/// Kept files on their way to their folders. Runs in the background, whatever screen is open.
+/// It holds its own copies of the items, because item numbers change after the Trash step.
+pub struct Mover {
+    pub waiting: Vec<Move> = []
+    pub lanes: Vec<Lane> = []
+    /// Makes every status file name new, so a script left over from an earlier run can't answer for another file.
+    pub run: u64 = 0
+    pub seq: u64 = 0
+    pub total: u64 = 0
+    pub total_bytes: u64 = 0
+    pub moved: u64 = 0
+    pub moved_bytes: u64 = 0
+    pub stuck: Vec<str> = []
+    pub offline: Vec<str> = []
+}
+
+pub fn Mover.running(m: Mover) -> bool { !m.waiting.is_empty() || !m.lanes.is_empty() }
+
+pub struct State {
+    pub items: Vec<Item> = []
+    pub queue: Vec<u64> = []
+    pub pos: u64 = 0
+    pub history: Vec<u64> = []
+    pub filter: Filter = .All
+    pub screen: Screen = .Swipe
+    pub drag: f32 = 0.0
+    pub flying: Option<u64> = .None
+    pub fly_seq: u64 = 0
+    pub wheel_last_ns: u64 = 0
+    pub wheel_locked: bool = false
+    pub wheel_seq: u64 = 0
+    pub pics: Vec<Pic> = []
+    pub thumbs: Vec<Pic> = []
+    pub unsaved: bool = false
+    pub jobs: Vec<Job> = []
+    pub rules: Vec<Rule> = []
+    pub rules_unsaved: bool = false
+    pub types: Vec<TypeRow> = []
+    pub review: Vec<u64> = []
+    pub copies: Vec<CopyGroup> = []
+    pub looking_for_copies: bool = false
+    pub gore: Gore = Gore {}
+    pub to_trash: Vec<u64> = []
+    pub mover: Mover = Mover {}
+    pub settings_unsaved: bool = false
+    pub trashed: u64 = 0
+    pub trashed_bytes: u64 = 0
+    pub skipped: Vec<str> = []
+    pub problem: str = ""
+}
+
+@derive(Copy)
+pub enum Msg {
+    Cut
+    Keep
+    Undo
+    Drag { dx: f32 }
+    Drop { dx: f32 }
+    DragCancel
+    Wheel { dx: f32, t: u64 }
+    WheelRest { seq: u64 }
+    Landed { seq: u64 }
+    Look
+    Filter { to: Filter }
+    Review
+    Back
+    Toggle { ix: u64 }
+    Finish
+    Folders
+    Copies
+    KeepThis { group: u64, ix: u64 }
+    MarkCopy { group: u64, ix: u64 }
+    CutCopies
+    Pick { slot: u64 }
+    Unpick { slot: u64 }
+    OpenTrash
+    Recheck
+    Progress
+    Blood { on: bool }
+    Focus { on: bool }
+    Tick
+}
+
+/// How far a card must travel, in points, before letting go decides it.
+pub const DECIDE_AT: f32 = 96.0
+/// A pause this long ends one trackpad swipe, so leftover momentum can't decide the next card.
+pub const WHEEL_GAP_NS: u64 = 140_000_000
+
+pub fn is_screenshot(name: str) -> bool {
+    let n = std.text.lower(name)
+    n.starts_with("screenshot") || n.starts_with("screen shot") || n.starts_with("screen recording") || n.starts_with("cleanshot")
+}
+
+/// Hidden files and downloads still in progress never show up.
+pub fn is_candidate(name: str) -> bool {
+    if name.is_empty() || name.starts_with(".") { return false }
+    let n = std.text.lower(name)
+    !(n.ends_with(".crdownload") || n.ends_with(".download") || n.ends_with(".part"))
+}
+
+/// The extension in lower case, without the dot.
+pub fn ext_of(name: str) -> str {
+    let e = std.text.lower(std.path.extension(name) ?? "")
+    if e.starts_with(".") { e[1..e.len()].clone() } else { e }
+}
+
+/// Cull draws these itself.
+pub fn is_model(name: str) -> bool { let e = ext_of(name); e == "stl" || e == "3mf" }
+
+/// Quick Look answers for these. It hangs on most other types, so those show their file icon.
+pub fn has_quick_look(name: str) -> bool {
+    let e = ext_of(name)
+    let yes = "|png|jpg|jpeg|heic|heif|gif|webp|avif|tif|tiff|bmp|pdf|mp4|mov|m4v|txt|md|csv|json|html|log|xml|conf|rtf|doc|docx|xls|xlsx|ppt|pptx|"
+    !e.is_empty() && yes.contains("|$e|")
+}
+
+pub fn is_movie(name: str) -> bool { let e = ext_of(name); e == "mp4" || e == "mov" || e == "m4v" }
+
+pub fn has_preview(name: str) -> bool { is_model(name) || has_quick_look(name) }
+
+pub fn type_key(it: Item) -> str {
+    if it.source == .Screenshots { return "screenshot" }
+    let e = ext_of(it.name)
+    if e.is_empty() { "other" } else { e }
+}
+
+pub fn type_name(key: str) -> str {
+    if key == "screenshot" { "Screenshots" } else if key == "other" { "No extension" } else { ".$key" }
+}
+
+/// The folder for this type, or "" when kept files stay where they are.
+pub fn State.dest(s: State, key: str) -> str {
+    for r in s.rules { if r.key == key { return r.dest.clone() } }
+    ""
+}
+
+pub fn State.set_dest(mut s: State, key: str, dest: str) {
+    s.rules.retain { r => r.key != key }
+    if !dest.is_empty() { s.rules.push(Rule { key: key.clone(), dest: dest.clone() }) }
+    s.rules_unsaved = true
+}
+
+pub fn folder_name(dest: str) -> str { std.path.file_name(dest) ?? dest.clone() }
+
+/// True for a kept file whose type has a folder it isn't in yet.
+pub fn State.will_move(s: State, ix: u64) -> bool {
+    if s.items[ix].verdict != .Keep || s.items[ix].leaving || s.items[ix].gone { return false }
+    let d = s.dest(type_key(s.items[ix]))
+    !d.is_empty() && !s.items[ix].path.starts_with("$d/")
+}
+
+pub fn State.moves(s: State) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.items.len() { if s.will_move(i) { n += 1 } }
+    n
+}
+
+pub fn encode_rules(s: State) -> str {
+    let out: str = ""
+    for r in s.rules { out.push("${r.key}\t${r.dest}\n") }
+    out
+}
+
+pub fn read_rules(text: str) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    for line in text.lines() {
+        let at = line.find("\t") catch { NotFound {} => continue }
+        if at > 0 && line.len() > at + 2 && line[at + 1..at + 2] == "/" {
+            out.push(Rule { key: line[0..at].clone(), dest: line[at + 1..line.len()].clone() })
+        }
+    }
+    out
+}
+
+/// Copies made by a browser or Finder have longer names, so the shortest name is the likely original.
+priv fn better_keeper(a: Item, b: Item) -> bool {
+    if (a.verdict == .Cut) != (b.verdict == .Cut) { return b.verdict == .Cut }
+    if (a.verdict == .Keep) != (b.verdict == .Keep) { return a.verdict == .Keep }
+    if a.name.len() != b.name.len() { return a.name.len() < b.name.len() }
+    a.mtime < b.mtime
+}
+
+/// Every set of identical files where at least one stays. Copies already cut stay listed, so you can see and undo them.
+/// Unfinished sets come first, then the biggest waste.
+pub fn State.find_copies(s: State) -> Vec<CopyGroup> {
+    let at: Map<u64, u64> = Map.new()
+    let all: Vec<CopyGroup> = []
+    for i in 0..s.items.len() {
+        let t = s.items[i].twin
+        if t == 0 || s.items[i].leaving || s.items[i].gone { continue }
+        if at.lookup(t) is .Some(g) {
+            if better_keeper(s.items[i], s.items[all[g].keep]) {
+                let old = all[g].keep
+                all[g].extra.push(old)
+                all[g].keep = i
+            } else { all[g].extra.push(i) }
+        } else {
+            at.insert(t, all.len())
+            all.push(CopyGroup { keep: i, extra: [] })
+        }
+    }
+    let out: Vec<CopyGroup> = []
+    for g in all { if !g.extra.is_empty() && s.items[g.keep].verdict != .Cut { out.push(g.clone()) } }
+    let waste: Vec<u64> = []
+    for it in s.items { waste.push(it.size) }
+    let handled: Vec<bool> = []
+    for i in 0..s.items.len() { handled.push(false) }
+    for g in out { handled[g.keep] = s.group_done(g) }
+    out.sort_by { a, b => if handled[a.keep] != handled[b.keep] { if handled[a.keep] { .Greater } else { .Less } } else { (waste[b.keep] * b.extra.len()).cmp(waste[a.keep] * a.extra.len()) } }
+    out
+}
+
+/// Extra copies you haven't marked yet.
+pub fn State.unmarked(s: State, gs: Vec<CopyGroup>) -> u64 {
+    let n: u64 = 0
+    for g in gs { for x in g.extra { if s.items[x].verdict != .Cut { n += 1 } } }
+    n
+}
+
+pub fn State.group_done(s: State, g: CopyGroup) -> bool {
+    for x in g.extra { if s.items[x].verdict != .Cut { return false } }
+    true
+}
+
+pub fn extra_count(gs: Vec<CopyGroup>) -> u64 { let n: u64 = 0; for g in gs { n += g.extra.len() }; n }
+
+pub fn State.extra_bytes(s: State, gs: Vec<CopyGroup>) -> u64 {
+    let n: u64 = 0
+    for g in gs { n += s.items[g.keep].size * g.extra.len() }
+    n
+}
+
+/// One short line about other copies of this file, or "".
+pub fn State.copy_note(s: State, ix: u64) -> str {
+    let t = s.items[ix].twin
+    if t == 0 { return "" }
+    let waiting: Option<u64> = .None
+    let cut = false
+    for i in 0..s.items.len() {
+        if i == ix || s.items[i].twin != t { continue }
+        match s.items[i].verdict {
+            .Keep => return "Same as ${shorten(s.items[i].name, 34)}, which you kept"
+            .Cut => cut = true
+            .Undecided => waiting = .Some(i)
+        }
+    }
+    if waiting is .Some(i) { return "Same as ${shorten(s.items[i].name, 34)}" }
+    if cut { "You cut the other copy, so this is the last one" } else { "" }
+}
+
+/// Reads the scanner's answer: a group number, a tab, then a path.
+pub fn State.read_twins(mut s: State, text: str) {
+    let seen: Map<str, u64> = Map.new()
+    for line in text.lines() {
+        let at = line.find("\t") catch { NotFound {} => continue }
+        seen.insert(line[at + 1..line.len()].clone(), std.num.parse_u64(line[0..at]) ?? 0)
+    }
+    for it in mut s.items { it.twin = seen.lookup(it.path) ?? 0 }
+}
+
+/// Paths worth comparing: only files of exactly the same size can be copies.
+pub fn State.suspects(s: State) -> str {
+    let sizes: Map<u64, u64> = Map.new()
+    for it in s.items { let n = sizes.lookup(it.size) ?? 0; sizes.insert(it.size, n + 1) }
+    let out: str = ""
+    for it in s.items {
+        if it.size > 0 && (sizes.lookup(it.size) ?? 0) > 1 && !it.path.contains("\n") { out.push("${it.path}\n") }
+    }
+    out
+}
+
+/// Every type among your files, most files first, plus types that already have a folder.
+priv fn State.list_types(mut s: State) {
+    let rows: Vec<TypeRow> = []
+    for it in s.items {
+        if it.gone { continue }
+        let k = type_key(it)
+        let hit = false
+        for r in mut rows { if r.key == k { r.count += 1; r.bytes += it.size; hit = true; break } }
+        if !hit { rows.push(TypeRow { key: k, count: 1, bytes: it.size }) }
+    }
+    for r in s.rules {
+        let hit = false
+        for t in rows { if t.key == r.key { hit = true; break } }
+        if !hit { rows.push(TypeRow { key: r.key.clone(), count: 0, bytes: 0 }) }
+    }
+    rows.sort_by { a, b => if a.count == b.count { a.key.cmp(b.key) } else { b.count.cmp(a.count) } }
+    s.types = move rows
+}
+
+/// The files to check, cuts first. Fixed when the screen opens, so tiles don't jump when clicked.
+priv fn State.list_review(mut s: State) {
+    let sizes: Vec<u64> = []
+    for it in s.items { sizes.push(it.size) }
+    let cuts: Vec<u64> = []
+    let moves: Vec<u64> = []
+    for i in 0..s.items.len() {
+        if s.items[i].verdict == .Cut { cuts.push(i) } else if s.will_move(i) { moves.push(i) }
+    }
+    cuts.sort_by { a, b => if sizes[a] == sizes[b] { a.cmp(b) } else { sizes[b].cmp(sizes[a]) } }
+    moves.sort_by { a, b => if sizes[a] == sizes[b] { a.cmp(b) } else { sizes[b].cmp(sizes[a]) } }
+    for i in moves { cuts.push(i) }
+    s.review = move cuts
+}
+
+pub fn human(bytes: u64) -> str {
+    let b = bytes.to_f64()
+    if bytes >= 1_000_000_000 { return "${std.text.fmt_f64_fixed(b / 1_000_000_000.0, 1)} GB" }
+    if bytes >= 1_000_000 { return "${std.text.fmt_f64_fixed(b / 1_000_000.0, 1)} MB" }
+    if bytes >= 1000 { return "${bytes / 1000} KB" }
+    "$bytes bytes"
+}
+
+pub fn files(n: u64) -> str { if n == 1 { "1 file" } else { "$n files" } }
+
+/// Shortens a long name in the middle, so the start and the extension stay readable.
+pub fn shorten(name: str, max: u64) -> str {
+    let cs: Vec<str> = []
+    let at: u64 = 0
+    while at < name.len() {
+        let end = at + 1
+        while end < name.len() && !name.is_char_boundary(end) { end += 1 }
+        cs.push(name[at..end].clone())
+        at = end
+    }
+    if cs.len() <= max || max < 8 { return name.clone() }
+    let tail = max / 3
+    let head = max - tail - 1
+    let out: str = ""
+    for i in 0..head { out.push(cs[i]) }
+    out.push("…")
+    for i in (cs.len() - tail)..cs.len() { out.push(cs[i]) }
+    out
+}
+
+priv fn wanted(f: Filter, s: Source) -> bool {
+    match f {
+        .All => true
+        .Screenshots => s == .Screenshots
+        .Downloads => s == .Downloads
+    }
+}
+
+/// Biggest files first: the first swipes free the most space.
+pub fn State.rebuild_queue(mut s: State) {
+    let q: Vec<u64> = []
+    for i in 0..s.items.len() {
+        if s.items[i].verdict == .Undecided && !s.items[i].gone && wanted(s.filter, s.items[i].source) { q.push(i) }
+    }
+    let sizes: Vec<u64> = []
+    for it in s.items { sizes.push(it.size) }
+    q.sort_by { a, b => if sizes[a] == sizes[b] { a.cmp(b) } else { sizes[b].cmp(sizes[a]) } }
+    s.queue = move q
+    s.pos = 0
+    s.drag = 0.0
+    s.flying = .None
+}
+
+pub fn State.current(s: State) -> Option<u64> {
+    if s.pos < s.queue.len() { .Some(s.queue[s.pos]) } else { .None }
+}
+
+pub fn State.ahead(s: State, n: u64) -> Option<u64> {
+    if s.pos + n < s.queue.len() { .Some(s.queue[s.pos + n]) } else { .None }
+}
+
+pub fn State.left(s: State) -> u64 { s.queue.len() - s.pos }
+
+pub fn State.left_bytes(s: State) -> u64 {
+    let n: u64 = 0
+    for i in s.pos..s.queue.len() { n += s.items[s.queue[i]].size }
+    n
+}
+
+pub fn State.count(s: State, v: Verdict) -> u64 {
+    let n: u64 = 0
+    for it in s.items { if it.verdict == v && !it.gone && !it.leaving { n += 1 } }
+    n
+}
+
+pub fn State.cut_bytes(s: State) -> u64 {
+    let n: u64 = 0
+    for it in s.items { if it.verdict == .Cut { n += it.size } }
+    n
+}
+
+/// Decides the current card and moves on. Returns the item, or `.None` when the pile is empty.
+pub fn State.decide(mut s: State, v: Verdict) -> Option<u64> {
+    let .Some(ix) = s.current() else { return .None }
+    s.items[ix].verdict = v
+    s.history.push(ix)
+    s.pos += 1
+    s.drag = 0.0
+    s.flying = .Some(ix)
+    s.fly_seq += 1
+    s.unsaved = true
+    .Some(ix)
+}
+
+/// Puts the last decided card back on top, even if the filter changed since.
+pub fn State.undo(mut s: State) -> Option<u64> {
+    let .Some(ix) = (try s.history.pop()).ok() else { return .None }
+    s.items[ix].verdict = .Undecided
+    s.flying = .None
+    s.drag = 0.0
+    s.unsaved = true
+    if s.pos > 0 && s.queue[s.pos - 1] == ix {
+        s.pos -= 1
+    } else {
+        let q: Vec<u64> = [ix]
+        for i in s.pos..s.queue.len() { if s.queue[i] != ix { q.push(s.queue[i]) } }
+        s.queue = move q
+        s.pos = 0
+    }
+    .Some(ix)
+}
+
+pub fn card_id(ix: u64) -> ui.Id {
+    ui.key("root").child("page").child("stage").child("slot$ix").child("card")
+}
+
+priv fn fling(mut s: State, v: Verdict, mut cmds: ui.Cmds<Msg>) {
+    let .Some(ix) = s.decide(v) else { return }
+    cmds.animate(card_id(ix), .X, if v == .Cut { -1700.0 } else { 1700.0 }, motion.SETTLE)
+    s.gore.fling(if v == .Cut { -1.0 } else { 1.0 }, v == .Cut)
+    cmds.after(std.time.millis(320), .Landed { seq: s.fly_seq })
+}
+
+priv fn settle_back(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.drag = 0.0
+    if s.current() is .Some(ix) { cmds.animate(card_id(ix), .X, 0.0, motion.SNAP) }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    // Anything you do gets the blood running again.
+    if !(msg is .Tick) && !(msg is .Landed { .. }) && !(msg is .WheelRest { .. }) { s.gore.touch = true }
+    match msg {
+        .Cut => if s.screen == .Swipe { fling(mut s, .Cut, mut cmds) }
+        .Keep => if s.screen == .Swipe { fling(mut s, .Keep, mut cmds) }
+        .Undo => if s.screen == .Swipe {
+            if s.undo() is .Some(ix) { cmds.animate(card_id(ix), .X, 0.0, motion.SNAP) }
+        }
+        .Drag { dx } => if s.current() is .Some(ix) {
+            s.drag = dx
+            cmds.animate(card_id(ix), .X, dx, motion.INSTANT)
+        }
+        .Drop { dx } => {
+            if dx <= -DECIDE_AT { fling(mut s, .Cut, mut cmds) }
+            else if dx >= DECIDE_AT { fling(mut s, .Keep, mut cmds) }
+            else { settle_back(mut s, mut cmds) }
+        }
+        .DragCancel => settle_back(mut s, mut cmds)
+        .Wheel { dx, t } => {
+            let fresh = t > s.wheel_last_ns && t - s.wheel_last_ns > WHEEL_GAP_NS
+            s.wheel_last_ns = t
+            if fresh { s.wheel_locked = false }
+            if s.wheel_locked { return }
+            let next = s.drag - dx
+            if next <= -DECIDE_AT * 1.5 { s.wheel_locked = true; fling(mut s, .Cut, mut cmds) }
+            else if next >= DECIDE_AT * 1.5 { s.wheel_locked = true; fling(mut s, .Keep, mut cmds) }
+            else if s.current() is .Some(ix) {
+                s.drag = next
+                s.wheel_seq += 1
+                cmds.animate(card_id(ix), .X, next, motion.INSTANT)
+                cmds.after(std.time.millis(200), .WheelRest { seq: s.wheel_seq })
+            }
+        }
+        .WheelRest { seq } => if seq == s.wheel_seq && !s.wheel_locked { settle_back(mut s, mut cmds) }
+        .Landed { seq } => if seq == s.fly_seq { s.flying = .None }
+        .Look => if s.current() is .Some(ix) { s.jobs.push(.Look { ix }) }
+        .Filter { to } => { s.filter = to; s.rebuild_queue() }
+        .Review => if s.count(.Cut) + s.moves() > 0 { s.flying = .None; s.list_review(); s.screen = .Review }
+        .Folders => { s.flying = .None; s.list_types(); s.screen = .Folders }
+        .Copies => {
+            s.copies = s.find_copies()
+            if !s.copies.is_empty() { s.flying = .None; s.screen = .Copies }
+        }
+        .KeepThis { group, ix } => if group < s.copies.len() && s.copies[group].extra.contains(ix) {
+            let old = s.copies[group].keep
+            for x in mut s.copies[group].extra { if x == ix { x = old } }
+            s.copies[group].keep = ix
+            // The two files trade places, so a mark moves to the file you no longer keep.
+            if s.items[ix].verdict == .Cut {
+                s.items[ix].verdict = .Undecided
+                s.items[old].verdict = .Cut
+                s.history = []
+                s.unsaved = true
+            }
+        }
+        .MarkCopy { group, ix } => if group < s.copies.len() && s.copies[group].extra.contains(ix) {
+            s.items[ix].verdict = if s.items[ix].verdict == .Cut { Verdict.Undecided } else { Verdict.Cut }
+            s.history = []
+            s.unsaved = true
+        }
+        .CutCopies => if s.screen == .Copies {
+            s.gore.fling(-1.0, true)
+            for g in s.copies { for x in g.extra { s.items[x].verdict = .Cut } }
+            s.history = []
+            s.unsaved = true
+        }
+        .Pick { slot } => if slot < s.types.len() { s.jobs.push(.Pick { slot }) }
+        .Unpick { slot } => if slot < s.types.len() { let k = s.types[slot].key.clone(); s.set_dest(k, "") }
+        .Back => {
+            // You have read the report, so problems stop showing on the main screen.
+            if s.screen == .Done && !s.mover.running() { s.mover.stuck = []; s.mover.offline = [] }
+            s.screen = .Swipe
+            s.rebuild_queue()
+        }
+        .Progress => { s.flying = .None; s.screen = .Done }
+        .Blood { on } => {
+            s.gore.off = !on
+            s.gore.throws = []
+            s.settings_unsaved = true
+        }
+        .Toggle { ix } => {
+            s.items[ix].verdict = if s.items[ix].verdict == .Cut { Verdict.Keep } else { Verdict.Cut }
+            s.unsaved = true
+        }
+        .Finish => if s.screen == .Review && s.count(.Cut) + s.moves() > 0 {
+            s.to_trash = []
+            s.trashed = 0
+            s.trashed_bytes = 0
+            s.skipped = []
+            if !s.mover.running() { s.mover = Mover { run: s.mover.run, seq: s.mover.seq } }
+            for i in 0..s.items.len() {
+                if s.items[i].verdict == .Cut { s.to_trash.push(i) } else if s.will_move(i) {
+                    let dest = s.dest(type_key(s.items[i]))
+                    s.items[i].leaving = true
+                    s.mover.total += 1
+                    s.mover.total_bytes += s.items[i].size
+                    s.mover.waiting.push(Move { item: s.items[i].clone(), dest })
+                }
+            }
+            // Small files first, so most of them are done early.
+            s.mover.waiting.sort_by { a, b => a.item.size.cmp(b.item.size) }
+            s.screen = .Finishing
+        }
+        .OpenTrash => s.jobs.push(.OpenTrash)
+        .Recheck => {
+            for it in mut s.items { if it.verdict == .Keep && !it.leaving && !it.gone { it.verdict = .Undecided } }
+            s.history = []
+            s.unsaved = true
+            s.screen = .Swipe
+            s.rebuild_queue()
+        }
+        .Focus { on } => { s.gore.focused = on; s.gore.touch = true }
+        .Tick => {}
+    }
+}
+
+/// One saved line per decision. The size and date are part of the key, so a changed file comes back.
+pub fn encode(s: State) -> str {
+    let out: str = ""
+    for it in s.items {
+        let v = match it.verdict { .Undecided => "", .Keep => "keep", .Cut => "cut" }
+        if !v.is_empty() && !it.gone && !it.path.contains("\n") { out.push("$v\t${it.size}\t${it.mtime}\t${it.path}\n") }
+    }
+    out
+}
+
+pub fn restore(mut s: State, saved: str) {
+    let seen: Map<str, Verdict> = Map.new()
+    for line in saved.lines() {
+        if line.starts_with("keep\t") { seen.insert(line[5..line.len()].clone(), .Keep) }
+        else if line.starts_with("cut\t") { seen.insert(line[4..line.len()].clone(), .Cut) }
+    }
+    for it in mut s.items {
+        if seen.lookup("${it.size}\t${it.mtime}\t${it.path}") is .Some(v) { it.verdict = v }
+    }
+}

@@ -1,0 +1,71 @@
+/// Developer tool: plays a short session on the folder in `CULL_HOME` and saves a picture of each screen.
+/// It refuses to run without `CULL_HOME`, so it can never touch real files.
+namespace cull.shots
+
+priv fn step_msg(step: u64) -> Option<cull.Msg> {
+    match step {
+        1 => .Some(.Drag { dx: -88.0 })
+        2 => .Some(.Drag { dx: 88.0 })
+        3 | 5 => .Some(.Keep)
+        4 => .Some(.Cut)
+        6 => .Some(.Folders)
+        7 => .Some(.Copies)
+        8 => .Some(.MarkCopy { group: 0, ix: 0 })
+        9 => .Some(.CutCopies)
+        10 => .Some(.Back)
+        11 => .Some(.Review)
+        12 => .Some(.Tick)
+        _ => .None
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { ui.WindowHost, std.sys.Host, ui.desktop.Host.Live, ui.desktop.DesktopSys } {
+        if cull.mesh.cli() is .Some(code) { return code }
+        if cull.copies_cli() is .Some(code) { return code }
+        let .Some(dir) = std.sys.Env.var("CULL_HOME") else {
+            std.sys.Stdio.eprintln("Set CULL_HOME to a test folder first")
+            return 1
+        }
+        let p = cull.places() catch { std.sys.IoError { .. } => return 1 }
+        let s = cull.load(p)
+        s.looking_for_copies = cull.start_copy_scan(p, s)
+        let l = cull.Loader {}
+        let r = ui.app.Runner.open<ui.app.Main, cull.Msg>()
+        defer r.close()
+        let step: u64 = 0
+        let calm = std.perf.now_ns()
+        while r.next(mut s, { s, mut sh => cull.shell(s, mut sh); sh.every("shots", std.time.millis(40), .Tick) }, { _, s, mut v => cull.draw(s, mut v) }, cull.on) {
+            let changed = false
+            s.gore.step(std.perf.now_ns())
+            let _ = r.with_window(ui.app.MAIN) { mut win => changed = cull.pump(p, mut s, mut l, mut win) }
+            if changed || s.gore.moving() { r.invalidate(ui.app.MAIN) }
+            let now = std.perf.now_ns()
+            if changed || cull.busy(s) || s.looking_for_copies || s.flying is .Some(_) || !s.gore.throws.is_empty() { calm = now }
+            if now - calm < 700_000_000 { continue }
+            let _ = r.with_window(ui.app.MAIN) { mut win => { let _ = win.screenshot("$dir/shot-$step.png") } }
+            // The picture above leaves out what macOS draws. CULL_SNAP photographs the real window, buttons included.
+            if std.sys.Env.var("CULL_SNAP") is .Some(snap) {
+                let c = std.sys.command("/bin/sh")
+                c.args = [snap, "$step"]
+                let _: Option<std.sys.Output> = try std.sys.Process.run(c)
+            }
+            std.sys.Stdio.eprintln("step $step left ${s.left()} cut ${s.count(.Cut)} pics ${s.pics.len()} trashed ${s.trashed} moved ${s.mover.moved} stuck ${s.mover.stuck.len()} skipped ${s.skipped.len()}")
+            step += 1
+            calm = now
+            if step == 12 {
+                // Shows the last screen without touching the Trash.
+                s.trashed = 4; s.trashed_bytes = 48_000_000
+                s.mover = cull.Mover { total: 12, moved: 11, moved_bytes: 900_000_000, total_bytes: 950_000_000, offline: ["/Volumes/3D/3D Prints"], stuck: ["bracket.stl"] }; s.screen = .Done
+            }
+            let .Some(m) = step_msg(step) else { break }
+            // Item numbers depend on the folder, so aim at the first copy that isn't marked yet.
+            let real = m
+            if real is .MarkCopy { .. } {
+                for x in s.copies[0].extra { if s.items[x].verdict != .Cut { real = .MarkCopy { group: 0, ix: x }; break } }
+            }
+            let _ = r.send(mut s, ui.app.MAIN, real, cull.on)
+        }
+    }
+    0
+}

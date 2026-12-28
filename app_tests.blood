@@ -1,0 +1,226 @@
+/// Drives the real screens and real file code, with no window and only temporary files.
+namespace cull
+
+priv fn frames(mut w: ui.Scene<Msg>, mut s: State, mut sh: ui.FakeShell, from_ms: u64, to_ms: u64) {
+    let t = from_ms
+    while t <= to_ms {
+        w.input_with(mut s, .Tick { now_ns: t * 1_000_000 }, draw, old_on)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        t += 16
+    }
+}
+
+priv fn old_on(mut s: State, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> { on(mut s, move m, mut c); move c }
+
+test "dragging the card left cuts it and right arrow keeps the next" {
+    let s = sample()
+    let w = ui.Scene.open<Msg>(256, 1000.0, 760.0)
+    let sh = ui.FakeShell {}
+    frames(mut w, mut s, mut sh, 16, 64)
+    let r = w.rect_of(card_id(1)) ?? ui.Rect.new(-1.0, 0.0, 0.0, 0.0)
+    assert r.x == 90.0 && r.w == 820.0
+    w.input_with(mut s, .Down { x: 500.0, y: 300.0 }, draw, old_on)
+    w.input_with(mut s, .Move { x: 420.0, y: 300.0 }, draw, old_on)
+    frames(mut w, mut s, mut sh, 80, 600)
+    assert (w.rect_of(card_id(1)) ?? r).x == 10.0
+    w.input_with(mut s, .Move { x: 350.0, y: 300.0 }, draw, old_on)
+    w.input_with(mut s, .Up { x: 350.0, y: 300.0 }, draw, old_on)
+    assert s.items[1].verdict == .Cut && s.current() == .Some(2)
+    frames(mut w, mut s, mut sh, 616, 1400)
+    assert s.flying is .None
+    w.input_with(mut s, .Key { key: .Right }, draw, old_on)
+    assert s.items[2].verdict == .Keep
+    w.input_with(mut s, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } }, draw, old_on)
+    assert s.items[2].verdict == .Undecided
+}
+
+test "scanning takes loose downloads and Desktop screenshots only" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cull")?
+        let home = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all("$home/Downloads/folder")?
+        std.sys.Fs.make_dir_all("$home/Desktop")?
+        std.sys.write_text("$home/Downloads/a.pdf", "aaaa")?
+        std.sys.write_text("$home/Downloads/.hidden", "x")?
+        std.sys.write_text("$home/Downloads/b.zip.crdownload", "x")?
+        std.sys.write_text("$home/Desktop/taxes.pdf", "important")?
+        std.sys.write_text("$home/Desktop/Screenshot 1.png", "ss")?
+        let p = Places { home: home.clone(), data: home.clone(), previews: "$home/p" }
+        let s = load(p)
+        assert s.items.len() == 2
+        assert s.items[0].name == "a.pdf" && s.items[1].name == "Screenshot 1.png"
+        let _ = s.decide(.Cut)
+        assert save(p, s)
+        let again = load(p)
+        assert again.count(.Cut) == 1 && again.left() == 1
+    }
+}
+
+test "a file that changed after the swipe is never moved" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cull")?
+        let home = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all("$home/Downloads")?
+        std.sys.write_text("$home/Downloads/a.pdf", "aaaa")?
+        let p = Places { home: home.clone(), data: home.clone(), previews: "$home/p" }
+        let s = load(p)
+        let _ = s.decide(.Cut)
+        std.sys.write_text("$home/Downloads/a.pdf", "edited since")?
+        s.to_trash = [0]
+        trash_some(Places { home: home.clone(), data: home.clone(), previews: home.clone() }, mut s, 20)
+        finish(mut s)
+        assert s.trashed == 0 && s.skipped.len() == 1 && s.screen == .Done
+        assert std.sys.Fs.exists("$home/Downloads/a.pdf")?
+        assert s.items[0].verdict == .Undecided
+    }
+}
+
+test "the card stays put when the review button appears" {
+    let s = sample()
+    let w = ui.Scene.open<Msg>(256, 1000.0, 760.0)
+    let sh = ui.FakeShell {}
+    frames(mut w, mut s, mut sh, 16, 64)
+    let before = w.rect_of(card_id(1)) ?? ui.Rect.new(-1.0, 0.0, 0.0, 0.0)
+    w.input_with(mut s, .Key { key: .Left }, draw, old_on)
+    frames(mut w, mut s, mut sh, 80, 900)
+    let after = w.rect_of(card_id(2)) ?? ui.Rect.new(-2.0, 0.0, 0.0, 0.0)
+    assert before.x == after.x && before.y == after.y && before.h == after.h
+}
+
+/// Runs the real copy script on one file and returns what it reported.
+priv fn run_move(home: str, dest: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let p = Places { home: home.clone(), data: home.clone(), previews: home.clone() }
+    let s = load(p)
+    s.mover.waiting = [Move { item: s.items[0].clone(), dest: dest.clone() }]
+    assert move_step(p, mut s)
+    let status = s.mover.lanes[0].status.clone()
+    for _ in 0..200u64 {
+        if std.sys.Fs.exists(status)? { let said = std.sys.Fs.read_text(status)?; std.sys.Fs.remove(status)?; return said }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    "timeout"
+}
+
+test "moving copies the file, never overwrites, and spots an identical copy" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cull")?
+        let home = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dest = "$home/3D Prints"
+        std.sys.Fs.make_dir_all("$home/Downloads")?
+        std.sys.write_text("$home/Downloads/it's $$5 \"part\".stl", "new")?
+        assert run_move(home, dest)?.starts_with("offline")
+        assert !std.sys.Fs.exists(dest)?
+        std.sys.Fs.make_dir_all(dest)?
+        std.sys.write_text("$dest/it's $$5 \"part\".stl", "somebody else's")?
+        assert run_move(home, dest)?.starts_with("ok")
+        assert std.sys.Fs.read_text("$dest/it's $$5 \"part\".stl")? == "somebody else's"
+        assert std.sys.Fs.read_text("$dest/it's $$5 \"part\" 2.stl")? == "new"
+        assert run_move(home, dest)?.starts_with("ok")
+        assert std.sys.Fs.list(dest)?.len() == 2
+        assert std.sys.Fs.exists("$home/Downloads/it's $$5 \"part\".stl")?
+    }
+}
+
+test "same size is not enough to be a duplicate" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cull")?
+        let home = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.write_text("$home/a", "same!")?
+        std.sys.write_text("$home/b", "other")?
+        std.sys.write_text("$home/c", "same!")?
+        assert group_copies(["$home/a", "$home/b", "$home/c", "$home/missing"]) == "1\t$home/a\n1\t$home/c\n"
+    }
+}
+
+test "cuts go first, then kept files move together while you sort" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cull")?
+        let home = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dest = "$home/Prints"
+        for d in ["Downloads", "Desktop", "Prints", "Bin", "cache"] { std.sys.Fs.make_dir_all("$home/$d")? }
+        for i in 0..8u64 { std.sys.write_text("$home/Downloads/part $i.stl", "model $i")? }
+        // Same name on both sides, and a name the numbering could collide with.
+        std.sys.write_text("$dest/part 1.stl", "older and different")?
+        std.sys.write_text("$home/Downloads/part 1 2.stl", "another file")?
+        std.sys.write_text("$home/Downloads/junk.zip", "junk")?
+        std.sys.write_text("$home/Downloads/later.zip", "undecided")?
+        std.sys.write_text("$home/bin.sh", "#!/bin/sh\nmv \"$$@\" '$home/Bin/'\n")?
+        let ch = std.sys.command("/bin/chmod")
+        ch.args = ["+x", "$home/bin.sh"]
+        let _: Option<std.sys.Output> = try std.sys.Process.run(ch)
+        let p = Places { home: home.clone(), data: home.clone(), previews: "$home/cache", trash: "$home/bin.sh" }
+        let s = load(p)
+        let c = ui.Cmds.new<Msg>()
+        s.set_dest("stl", dest)
+        for it in mut s.items { it.verdict = if it.name == "junk.zip" { .Cut } else if it.name == "later.zip" { .Undecided } else { .Keep } }
+        on(mut s, .Review, mut c)
+        on(mut s, .Finish, mut c)
+        assert s.to_trash.len() == 1 && s.mover.waiting.len() == 9 && s.moves() == 0
+        trash_some(p, mut s, 25)
+        finish(mut s)
+        assert s.trashed == 1 && !std.sys.Fs.exists("$home/Downloads/junk.zip")? && std.sys.Fs.list("$home/Bin")?.len() == 1
+        // Back to sorting while the copies run. Files on their way can't be cut or shown again.
+        on(mut s, .Back, mut c)
+        on(mut s, .Recheck, mut c)
+        assert s.left() == 1
+        let most: u64 = 0
+        for _ in 0..500u64 {
+            let _ = move_step(p, mut s)
+            if s.mover.lanes.len() > most { most = s.mover.lanes.len() }
+            if !s.mover.running() { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert !s.mover.running() && most == LANES
+        assert s.mover.moved == 9 && s.mover.stuck.is_empty()
+        assert std.sys.Fs.list("$home/Downloads")?.len() == 1 && std.sys.Fs.list("$home/Bin")?.len() == 10
+        assert std.sys.Fs.list(dest)?.len() == 10
+        assert std.sys.Fs.read_text("$dest/part 1.stl")? == "older and different"
+        assert !encode(s).contains("part")
+    }
+}
+
+test "when the folder is missing, every file stays and is offered again" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cull")?
+        let home = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        for d in ["Downloads", "cache"] { std.sys.Fs.make_dir_all("$home/$d")? }
+        for i in 0..6u64 { std.sys.write_text("$home/Downloads/part $i.stl", "model $i")? }
+        let p = Places { home: home.clone(), data: home.clone(), previews: "$home/cache" }
+        let s = load(p)
+        let c = ui.Cmds.new<Msg>()
+        s.set_dest("stl", "$home/not mounted")
+        for it in mut s.items { it.verdict = .Keep }
+        on(mut s, .Review, mut c)
+        on(mut s, .Finish, mut c)
+        for _ in 0..300u64 { let _ = move_step(p, mut s); if !s.mover.running() { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+        assert s.mover.stuck.len() == 6 && s.mover.offline.len() == 1 && s.moves() == 6
+        assert std.sys.Fs.list("$home/Downloads")?.len() == 6
+    }
+}
+
+test "the blood switch is remembered" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cull")?
+        let home = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all("$home/Downloads")?
+        let p = Places { home: home.clone(), data: home.clone(), previews: home.clone() }
+        let s = load(p)
+        let c = ui.Cmds.new<Msg>()
+        assert !s.gore.off
+        on(mut s, .Blood { on: false }, mut c)
+        assert s.settings_unsaved && save_settings(p, s)
+        let again = load(p)
+        assert again.gore.off && !again.gore.moving() && again.gore.every_ms() == 0
+        again.gore.fling(-1.0, true)
+        assert again.gore.throws.is_empty()
+        on(mut again, .Blood { on: true }, mut c)
+        assert save_settings(p, again) && !load(p).gore.off
+    }
+}

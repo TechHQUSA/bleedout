@@ -1,0 +1,149 @@
+/// Every screen, at the normal and the smallest window size: nothing under the window buttons, nothing cut off.
+namespace cull
+
+const SIZES: [(f32, f32); 2] = [(1000.0, 760.0), (980.0, 520.0)]
+
+priv fn crowded() -> State {
+    let s = State {}
+    for i in 0..40u64 {
+        let ext = if i % 4 == 0 { "3mf" } else if i % 4 == 1 { "stl" } else if i % 4 == 2 { "png" } else { "pdf" }
+        let name = if i % 5 == 0 { "a very long file name that someone downloaded twice from a web site number $i (1).$ext" } else { "part $i.$ext" }
+        s.items.push(Item { path: "/t/$name", name, size: 98_234_567 * (i + 1), mtime: 1_700_000_000_000_000_000, inode: i, source: if i % 4 == 2 { .Screenshots } else { .Downloads }, twin: i / 3 + 1 })
+    }
+    s.set_dest("stl", "/Volumes/3D/3D Prints/Some Quite Long Folder Name/And Another One Inside It/Finished Parts To Print Later")
+    s.set_dest("3mf", "/Volumes/3D/3D Prints")
+    s.rebuild_queue()
+    for i in 0..18u64 { let _ = s.decide(if i % 2 == 0 { .Cut } else { .Keep }) }
+    s.flying = .None
+    s
+}
+
+priv fn screens() -> Vec<State> {
+    let out: Vec<State> = []
+    let c = ui.Cmds.new<Msg>()
+    let bloody = crowded()
+    bloody.gore.step(1_000_000_000)
+    bloody.gore.fling(-1.0, true)
+    bloody.gore.step(1_010_000_000)
+    bloody.gore.step(1_260_000_000)
+    out.push(move bloody)
+    let swipe = crowded()
+    swipe.drag = 80.0
+    out.push(move swipe)
+    let empty = State {}
+    empty.problem = "Cull can't read Downloads. Allow it in System Settings > Privacy & Security > Files and Folders, then open Cull again."
+    out.push(move empty)
+    for m in [Msg.Review, Msg.Folders, Msg.Copies] { let s = crowded(); on(mut s, m, mut c); out.push(move s) }
+    let half = crowded()
+    on(mut half, .Copies, mut c)
+    on(mut half, .MarkCopy { group: 0, ix: half.copies[0].extra[0] }, mut c)
+    out.push(move half)
+    let marked = crowded()
+    on(mut marked, .Copies, mut c)
+    on(mut marked, .CutCopies, mut c)
+    out.push(move marked)
+    let busy_one = crowded()
+    on(mut busy_one, .Review, mut c)
+    on(mut busy_one, .Finish, mut c)
+    out.push(busy_one.clone())
+    // Copying in the background: the report, then the main screen with its progress button.
+    busy_one.to_trash = []
+    busy_one.trashed = 128
+    busy_one.trashed_bytes = 5_000_000_000
+    busy_one.mover.total = 1231
+    busy_one.mover.moved = 1128
+    busy_one.mover.moved_bytes = busy_one.mover.total_bytes / 2
+    busy_one.screen = .Done
+    out.push(busy_one.clone())
+    on(mut busy_one, .Back, mut c)
+    out.push(move busy_one)
+    let dry = crowded()
+    on(mut dry, .Blood { on: false }, mut c)
+    on(mut dry, .Folders, mut c)
+    out.push(move dry)
+    let done = crowded()
+    done.screen = .Done
+    done.mover.moved = 11
+    done.trashed = 4
+    done.trashed_bytes = 5_000_000
+    done.mover.offline = ["/Volumes/3D/3D Prints"]
+    done.mover.stuck = [done.items[0].name.clone(), done.items[5].name.clone(), done.items[10].name.clone()]
+    done.skipped = [done.items[15].name.clone()]
+    out.push(move done)
+    out
+}
+
+priv fn settled(mut s: State, w_pt: f32, h_pt: f32) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(1024, w_pt, h_pt)
+    let sh = ui.FakeShell {}
+    frames(mut w, mut s, mut sh, 16, 400)
+    w
+}
+
+test "nothing sits under the window buttons on any screen" {
+    let seen: u64 = 0
+    for size in SIZES {
+        for s0 in screens() {
+            let s = s0.clone()
+            let w = settled(mut s, size.0, size.1)
+            let strip = ui.key("root").child("page").child("title-strip")
+            for i in 0..w.slab.shown.id.len() {
+                let r = w.slab.shown.presented[i]
+                if w.slab.shown.id[i] == strip || r.h >= size.1 || r.h <= 0.0 { continue }
+                assert r.y >= TITLE_STRIP
+                seen += 1
+            }
+        }
+    }
+    assert seen > 200
+}
+
+test "nothing runs off the sides or bottom of the window" {
+    for size in SIZES {
+        for s0 in screens() {
+            let s = s0.clone()
+            let w = settled(mut s, size.0, size.1)
+            let scrolls = s.screen == .Review || s.screen == .Folders || s.screen == .Copies
+            for i in 0..w.slab.shown.id.len() {
+                let r = w.slab.shown.presented[i]
+                if r.w <= 0.0 { continue }
+                assert r.x >= -0.5 && r.x + r.w <= size.0 + 0.5
+                assert scrolls || r.y + r.h <= size.1 + 0.5
+            }
+        }
+    }
+}
+
+test "the layout checker finds no clipped or overlapping text" {
+    let n: u64 = 0
+    for size in SIZES {
+        for s0 in screens() {
+            let s = s0.clone()
+            let w = settled(mut s, size.0, size.1)
+            for f in ui.lint_layout(w, ui.LayoutLintConfig {}) { n += 1; if n < 30 { dbg("${size.0} ${s.screen is .Swipe} ${s.screen is .Review} ${s.screen is .Folders} ${s.screen is .Copies} | ${f.detail} | ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h} m=${f.measured}") } }
+        }
+    }
+    assert n == 0
+}
+
+test "row buttons on the duplicates screen line up, before and after marking" {
+    for size in SIZES {
+        let s = crowded()
+        let c = ui.Cmds.new<Msg>()
+        on(mut s, .Copies, mut c)
+        on(mut s, .MarkCopy { group: 0, ix: s.copies[0].extra[0] }, mut c)
+        let w = settled(mut s, size.0, size.1)
+        let right: f32 = -1.0
+        let seen: u64 = 0
+        for g in 0..s.copies.len() {
+            for x in s.copies[g].extra {
+                let row = ui.key("root").child("page").child("groups").index(g).child("files").child("f$x")
+                let .Some(r) = w.rect_of(row.child("acts").child("mark")) else { continue }
+                if right < 0.0 { right = r.x + r.w }
+                assert std.f32.abs(r.x + r.w - right) < 0.6
+                seen += 1
+            }
+        }
+        assert seen >= 3
+    }
+}

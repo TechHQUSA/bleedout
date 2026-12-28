@@ -1,0 +1,160 @@
+/// The window and the loop. Drawing never waits for the disk: previews load ahead, one picture per turn.
+namespace cull
+
+/// Cards to prepare ahead of the one on screen.
+const AHEAD: u64 = 8
+/// The GPU holds 256 pictures. Files past this limit show their icon on the review screen.
+const MAX_THUMBS: u64 = 220
+
+pub struct Loader { pub asked: Set<u64> = Set.new() }
+
+pub fn busy(s: State) -> bool {
+    if s.unsaved || s.rules_unsaved || s.settings_unsaved || !s.jobs.is_empty() || s.screen == .Finishing { return true }
+    if s.screen == .Swipe {
+        for n in 0..AHEAD { if s.ahead(n) is .Some(ix) && pic_of(s.pics, ix) is .None { return true } }
+    }
+    if s.thumbs.len() < MAX_THUMBS {
+        for i in thumbs_wanted(s) { if pic_of(s.thumbs, i) is .None { return true } }
+    }
+    false
+}
+
+/// Files whose small pictures are on screen now.
+priv fn thumbs_wanted(s: State) -> Vec<u64> {
+    if s.screen == .Review { return s.review.clone() }
+    let out: Vec<u64> = []
+    if s.screen == .Copies { for g in s.copies { out.push(g.keep) } }
+    out
+}
+
+/// Fetches one picture for `ix`. Returns true when `into` changed.
+priv fn fetch(p: Places, s: State, ix: u64, max: u32, mut into: Vec<Pic>, mut l: Loader, mut win: ui.Window) -> bool
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Process }
+{
+    if !has_preview(s.items[ix].name) {
+        into.push(Pic { ix, image: ui.ImageId.none(), w: 1.0, h: 1.0, failed: true })
+        return true
+    }
+    if l.asked.insert(ix) { start_preview(p, s.items[ix]) }
+    match move take_preview(p, s.items[ix], max) {
+        .Waiting => false
+        .None => { into.push(Pic { ix, image: ui.ImageId.none(), w: 1.0, h: 1.0, failed: true }); true }
+        .Picture(img) => {
+            let id = win.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+            into.push(Pic { ix, image: id, w: img.w.to_f32(), h: img.h.to_f32(), failed: id.is_none() })
+            true
+        }
+    }
+}
+
+priv fn drop_pics(mut pics: Vec<Pic>, keep: Vec<u64>, mut win: ui.Window) needs { ui.WindowHost } {
+    let left: Vec<Pic> = []
+    for p in pics {
+        if keep.contains(p.ix) { left.push(p) } else { win.release_image(p.image) }
+    }
+    pics = move left
+}
+
+/// Things the user asked for. Kept apart from `pump` because the folder picker blocks until it closes.
+pub fn do_jobs(p: Places, mut s: State) needs { std.sys.Process, ui.desktop.Host } {
+    let jobs = std.mem.take(mut s.jobs)
+    for j in jobs { match j {
+        .Look { ix } => look(s.items[ix])
+        .OpenTrash => open_trash(p)
+        .Pick { slot } => pick_folder(mut s, slot)
+    } }
+}
+
+/// One turn of disk work. Returns true when the window must redraw.
+pub fn pump(p: Places, mut s: State, mut l: Loader, mut win: ui.Window) -> bool
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Process }
+{
+    let changed = false
+    if s.unsaved && save(p, s) { s.unsaved = false }
+    if s.rules_unsaved && save_rules(p, s) { s.rules_unsaved = false }
+    if s.settings_unsaved && save_settings(p, s) { s.settings_unsaved = false }
+    // Cuts are quick and copies are slow, so the Trash always goes first.
+    if s.to_trash.is_empty() && move_step(p, mut s) { changed = true }
+    if s.looking_for_copies && s.screen != .Finishing && take_copies(p, mut s) { s.looking_for_copies = false; changed = true }
+    match s.screen {
+        .Swipe => {
+            let keep: Vec<u64> = []
+            if s.flying is .Some(ix) { keep.push(ix) }
+            for back in 1..4u64 { if s.history.len() >= back { keep.push(s.history[s.history.len() - back]) } }
+            for n in 0..AHEAD { if s.ahead(n) is .Some(ix) { keep.push(ix) } }
+            drop_pics(mut s.pics, keep, mut win)
+            if !s.thumbs.is_empty() { drop_pics(mut s.thumbs, [], mut win) }
+            for n in 0..AHEAD {
+                let .Some(ix) = s.ahead(n) else { break }
+                if pic_of(s.pics, ix) is .Some(_) { continue }
+                let pics = std.mem.take(mut s.pics)
+                let got = fetch(p, s, ix, 1200, mut pics, mut l, mut win)
+                s.pics = move pics
+                if got { changed = true; break }
+            }
+        }
+        .Review | .Copies => {
+            if !s.pics.is_empty() { drop_pics(mut s.pics, [], mut win) }
+            let started: u64 = 0
+            for ix in thumbs_wanted(s) {
+                if s.thumbs.len() >= MAX_THUMBS || started >= 6 { break }
+                if pic_of(s.thumbs, ix) is .Some(_) { continue }
+                started += 1
+                let thumbs = std.mem.take(mut s.thumbs)
+                let got = fetch(p, s, ix, 320, mut thumbs, mut l, mut win)
+                s.thumbs = move thumbs
+                if got { changed = true; break }
+            }
+        }
+        .Finishing => {
+            if !s.thumbs.is_empty() { drop_pics(mut s.thumbs, [], mut win) }
+            if !s.to_trash.is_empty() { trash_some(p, mut s, 25); changed = true }
+            else { finish(mut s); l.asked = Set.new(); changed = true }
+        }
+        .Done | .Folders => {}
+    }
+    changed
+}
+
+pub fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "Cull", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size { w: 1000.0, h: 760.0 }, min: .Some(ui.app.Size { w: 980.0, h: 520.0 }) }
+    })
+    if busy(s) { sh.every("pump", std.time.millis(30), .Tick) }
+    else if s.mover.running() { sh.every("pump", std.time.millis(100), .Tick) }
+    else if s.looking_for_copies { sh.every("pump", std.time.millis(250), .Tick) }
+    let ms = s.gore.every_ms().to_i64()
+    if ms > 0 { sh.every("blood", std.time.millis(ms), .Tick) }
+    sh.on_change { info => .Focus { on: info.focused } }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { ui.WindowHost, std.sys.Host, ui.desktop.Host.Live, ui.desktop.DesktopSys } {
+        if cull.mesh.cli() is .Some(code) { return code }
+        if copies_cli() is .Some(code) { return code }
+        let p = places() catch { std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("Cull can't write to $path")
+            return 1
+        } }
+        let s = load(p)
+        s.looking_for_copies = start_copy_scan(p, s)
+        s.gore.calm = reduce_motion()
+        let l = Loader {}
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        while r.next(mut s, shell, { _, s, mut v => draw(s, mut v) }, on) {
+            let changed = !s.jobs.is_empty() || s.gore.moving()
+            s.gore.step(std.perf.now_ns())
+            do_jobs(p, mut s)
+            let _ = r.with_window(ui.app.MAIN) { mut win =>
+                if pump(p, mut s, mut l, mut win) { changed = true }
+            }
+            if changed { r.invalidate(ui.app.MAIN) }
+        }
+        if s.unsaved { let _ = save(p, s) }
+        if s.rules_unsaved { let _ = save_rules(p, s) }
+        if s.settings_unsaved { let _ = save_settings(p, s) }
+        clear_previews(p.previews)
+    }
+    0
+}

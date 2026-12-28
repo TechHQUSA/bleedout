@@ -1,0 +1,39 @@
+namespace cull.mesh
+
+priv const CUBE: str = "<model><resources><object id=\"1\"><mesh><vertices><vertex x=\"0\" y=\"0\" z=\"0\"/><vertex x=\"10\" y=\"0\" z=\"0\"/><vertex x=\"0\" y=\"10\" z=\"0\"/><vertex z=\"1e1\" x=\"0.0\" y=\"-0\"/></vertices><triangles><triangle v1=\"0\" v2=\"1\" v3=\"3\"/><triangle v1=\"0\" v2=\"1\" v3=\"2\"/></triangles></mesh></object><object id=\"2\"><components><component objectid=\"1\" transform=\"1 0 0 0 1 0 0 0 1 5 0 0\"/></components></object></resources><build><item objectid=\"2\" transform=\"1 0 0 0 1 0 0 0 1 0 0 7\"/></build></model>"
+
+test "numbers" {
+    assert number(b"-12.5", 0, 5) == -12.5
+    assert std.f64.abs(number(b"2.5e-3", 0, 6) - 0.0025) < 1.0e-9
+    assert number(b"3E2", 0, 3) == 300.0
+}
+
+test "3mf objects, components and transforms" {
+    let m = Model {}
+    assert feed(mut m, CUBE, "a.model") == CUBE.len()
+    assert m.verts.len() == 4 && m.tris.len() == 6 && m.objects.len() == 2
+    assert m.verts[3].z == 10.0
+    let t = m.objects[1].parts[0].xf.then(m.items[0].xf)
+    let p = t.apply(V3 { x: 1.0, y: 2.0, z: 3.0 })
+    assert p.x == 6.0 && p.y == 2.0 && p.z == 10.0
+    assert draw_model(m) is .Some(_)
+}
+
+test "3mf split across chunks reads the same" {
+    let m = Model {}
+    let used = feed(mut m, CUBE[0..230], "a.model")
+    let _ = feed(mut m, CUBE[used..CUBE.len()], "a.model")
+    assert m.verts.len() == 4 && m.tris.len() == 6
+}
+
+test "broken files give no picture instead of a crash" {
+    assert draw_stl(b"solid nothing") is .None
+    let m = Model {}
+    let _ = feed(mut m, b"<triangle v1=\"9\" v2=\"8\" v3=\"7\"/>", "a")
+    assert draw_model(m) is .None
+}
+
+test "picture choice" {
+    assert best_picture(["Metadata/pick_1.png", "Metadata/plate_1.png"]) == .Some("Metadata/plate_1.png")
+    assert best_picture(["Metadata/pick_1.png", "Metadata/plate_1_small.png"]) is .None
+}

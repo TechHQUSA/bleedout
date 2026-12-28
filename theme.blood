@@ -1,0 +1,27 @@
+/// The Blood look, shared by every app we write in Blood. Copy this file into a new app and change the namespace.
+/// Dried-blood blacks for surfaces, bone for text and safe actions, fresh red only for things that destroy.
+namespace cull
+
+pub const BG: u32 = 0x120608
+pub const MATTE: u32 = 0x180a0d
+pub const CARD: u32 = 0x241014
+pub const LINE: u32 = 0x46222a
+pub const LINE_HI: u32 = 0x5c2d37
+/// Fill behind something already marked for the Trash.
+pub const WOUND: u32 = 0x4a0d15
+pub const RED: u32 = 0xb5121f
+pub const RED_HI: u32 = 0xd01c2b
+/// Red that stays readable as small text on dark surfaces.
+pub const RED_TEXT: u32 = 0xff8f8a
+pub const BONE: u32 = 0xeadccd
+pub const BONE_HI: u32 = 0xfff3e6
+/// Text on bone.
+pub const INK: u32 = 0x22090d
+pub const TEXT: u32 = 0xf7ece4
+pub const SOFT: u32 = 0xc2a5a1
+
+/// macOS draws the close, minimize and zoom buttons over the top left of the window.
+/// Every screen starts below this strip. It is also where you drag the window.
+pub const TITLE_STRIP: f32 = 34.0
+/// Drips start right of the window buttons.
+pub const BUTTONS_W: f32 = 92.0

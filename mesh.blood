@@ -1,0 +1,425 @@
+/// Draws STL and 3MF models. Runs in its own process (`Cull --render`), so a huge model can't stall the window.
+namespace cull.mesh
+
+@derive(Copy)
+pub struct V3 { pub x: f32, pub y: f32, pub z: f32 }
+
+/// Row-vector 3x4 transform, in the order 3MF writes it.
+@derive(Copy)
+pub struct Xf { pub m: [f32; 12] }
+
+pub const IDENTITY: Xf = Xf { m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0] }
+
+pub fn Xf.apply(t: Xf, p: V3) -> V3 {
+    V3 {
+        x: p.x * t.m[0] + p.y * t.m[3] + p.z * t.m[6] + t.m[9]
+        y: p.x * t.m[1] + p.y * t.m[4] + p.z * t.m[7] + t.m[10]
+        z: p.x * t.m[2] + p.y * t.m[5] + p.z * t.m[8] + t.m[11]
+    }
+}
+
+/// `a` first, then `b`.
+pub fn Xf.then(a: Xf, b: Xf) -> Xf {
+    let o = a.m
+    for r in 0..4u64 {
+        for c in 0..3u64 {
+            let s: f32 = a.m[r * 3] * b.m[c] + a.m[r * 3 + 1] * b.m[3 + c] + a.m[r * 3 + 2] * b.m[6 + c]
+            o[r * 3 + c] = if r == 3 { s + b.m[9 + c] } else { s }
+        }
+    }
+    Xf { m: o }
+}
+
+pub struct Part { pub path: str, pub id: u64, pub xf: Xf }
+
+/// One 3MF object: its own triangles, or a list of other objects.
+pub struct Object {
+    pub path: str
+    pub id: u64
+    pub v0: u64
+    pub t0: u64
+    pub t1: u64
+    pub parts: Vec<Part> = []
+}
+
+pub struct Model {
+    pub verts: Vec<V3> = []
+    pub tris: Vec<u32> = []
+    pub objects: Vec<Object> = []
+    pub items: Vec<Part> = []
+}
+
+// Reading
+
+priv fn f32_at(b: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(b, at)) }
+
+pub fn stl_count(b: [u8]) -> Option<u64> {
+    if b.len() < 84 { return .None }
+    let n = std.bytes.load_u32_le(b, 80).to_u64()
+    if n > 0 && b.len() >= 84 + n * 50 { .Some(n) } else { .None }
+}
+
+/// Fast number reader for coordinates. Stops at the first byte that isn't part of a number.
+pub fn number(b: [u8], from: u64, to: u64) -> f64 {
+    let i = from
+    while i < to && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+    let neg = false
+    if i < to && (b[i] == '-' || b[i] == '+') { neg = b[i] == '-'; i += 1 }
+    let v: f64 = 0.0
+    while i < to && b[i] >= '0' && b[i] <= '9' { v = v * 10.0 + (b[i] - '0').to_f64(); i += 1 }
+    if i < to && b[i] == '.' {
+        i += 1
+        let k: f64 = 0.1
+        while i < to && b[i] >= '0' && b[i] <= '9' { v += (b[i] - '0').to_f64() * k; k *= 0.1; i += 1 }
+    }
+    if i < to && (b[i] == 'e' || b[i] == 'E') {
+        i += 1
+        let down = false
+        if i < to && (b[i] == '-' || b[i] == '+') { down = b[i] == '-'; i += 1 }
+        let e: u64 = 0
+        while i < to && b[i] >= '0' && b[i] <= '9' && e < 60 { e = e * 10 + (b[i] - '0').to_u64(); i += 1 }
+        for _ in 0..e { v = if down { v * 0.1 } else { v * 10.0 } }
+    }
+    if neg { 0.0 - v } else { v }
+}
+
+pub fn read_ascii_stl(b: [u8], mut m: Model) {
+    let i: u64 = 0
+    while i + 7 < b.len() {
+        if b[i] == 'v' && b[i + 1] == 'e' && b[i + 5] == 'x' && b[i + 6] == ' ' {
+            let p: [f32; 3] = [0.0, 0.0, 0.0]
+            i += 6
+            for k in 0..3u64 {
+                while i < b.len() && b[i] == ' ' { i += 1 }
+                let e = i
+                while e < b.len() && b[e] > ' ' { e += 1 }
+                p[k] = number(b, i, e).to_f32()
+                i = e
+            }
+            m.tris.push(m.verts.len().to_u32())
+            m.verts.push(V3 { x: p[0], y: p[1], z: p[2] })
+        } else { i += 1 }
+    }
+}
+
+priv fn is_tag(b: [u8], at: u64, end: u64, name: [u8]) -> bool {
+    if at + name.len() > end { return false }
+    for i in 0..name.len() { if b[at + i] != name[i] { return false } }
+    at + name.len() == end || b[at + name.len()] <= ' ' || b[at + name.len()] == '/'
+}
+
+/// Finds `name="..."` inside a tag and returns where the value starts and ends.
+priv fn attr(b: [u8], from: u64, to: u64, name: [u8]) -> Option<(u64, u64)> {
+    let i = from
+    while i + name.len() + 2 < to {
+        let hit = b[i] <= ' ' && b[i + name.len() + 1] == '='
+        if hit { for k in 0..name.len() { if b[i + 1 + k] != name[k] { hit = false; break } } }
+        if hit {
+            let s = i + name.len() + 3
+            let e = s
+            while e < to && b[e] != '"' && b[e] != '\'' { e += 1 }
+            return .Some((s, e))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn attr_num(b: [u8], from: u64, to: u64, name: [u8]) -> f64 {
+    match attr(b, from, to, name) { .Some(r) => number(b, r.0, r.1), .None => 0.0 }
+}
+
+priv fn attr_xf(b: [u8], from: u64, to: u64) -> Xf {
+    let .Some(r) = attr(b, from, to, b"transform") else { return IDENTITY }
+    let out = IDENTITY.m
+    let i = r.0
+    for k in 0..12u64 {
+        while i < r.1 && b[i] <= ' ' { i += 1 }
+        let e = i
+        while e < r.1 && b[e] > ' ' { e += 1 }
+        if e == i { return IDENTITY }
+        out[k] = number(b, i, e).to_f32()
+        i = e
+    }
+    Xf { m: out }
+}
+
+priv fn attr_path(b: [u8], from: u64, to: u64, here: str) -> str {
+    let .Some(r) = attr(b, from, to, b"p:path") else { return here.clone() }
+    let s = if r.0 < r.1 && b[r.0] == '/' { r.0 + 1 } else { r.0 }
+    std.text.from_utf8_slice(b[s..r.1]) ?? here.clone()
+}
+
+/// Reads every complete tag in `b` and returns how many bytes it used. The rest waits for more input.
+pub fn feed(mut m: Model, b: [u8], here: str) -> u64 {
+    let i: u64 = 0
+    let n = b.len()
+    loop {
+        while i < n && b[i] != '<' { i += 1 }
+        let e = i
+        while e < n && b[e] != '>' { e += 1 }
+        if e >= n { break i }
+        let t = i + 1
+        if is_tag(b, t, e, b"vertex") {
+            m.verts.push(V3 { x: attr_num(b, t, e, b"x").to_f32(), y: attr_num(b, t, e, b"y").to_f32(), z: attr_num(b, t, e, b"z").to_f32() })
+        } else if is_tag(b, t, e, b"triangle") {
+            let base = if m.objects.is_empty() { 0 } else { m.objects[m.objects.len() - 1].v0 }
+            m.tris.push((base + attr_num(b, t, e, b"v1").to_u64()).to_u32())
+            m.tris.push((base + attr_num(b, t, e, b"v2").to_u64()).to_u32())
+            m.tris.push((base + attr_num(b, t, e, b"v3").to_u64()).to_u32())
+        } else if is_tag(b, t, e, b"object") {
+            m.objects.push(Object { path: here.clone(), id: attr_num(b, t, e, b"id").to_u64(), v0: m.verts.len(), t0: m.tris.len(), t1: m.tris.len() })
+        } else if is_tag(b, t, e, b"/object") {
+            if !m.objects.is_empty() { let k = m.objects.len() - 1; m.objects[k].t1 = m.tris.len() }
+        } else if is_tag(b, t, e, b"component") {
+            let p = Part { path: attr_path(b, t, e, here), id: attr_num(b, t, e, b"objectid").to_u64(), xf: attr_xf(b, t, e) }
+            if !m.objects.is_empty() { let k = m.objects.len() - 1; m.objects[k].parts.push(move p) }
+        } else if is_tag(b, t, e, b"item") {
+            m.items.push(Part { path: attr_path(b, t, e, here), id: attr_num(b, t, e, b"objectid").to_u64(), xf: attr_xf(b, t, e) })
+        }
+        i = e + 1
+    }
+}
+
+priv fn place(m: Model, p: Part, xf: Xf, depth: u64, mut out: Scene) {
+    if depth > 8 { return }
+    for o in m.objects {
+        if o.id != p.id || o.path != p.path { continue }
+        for k in o.t0..o.t1 {
+            let v = m.tris[k].to_u64()
+            out.corner(if v < m.verts.len() { xf.apply(m.verts[v]) } else { V3 { x: 0.0, y: 0.0, z: 0.0 } })
+        }
+        for c in o.parts { place(m, c, c.xf.then(xf), depth + 1, mut out) }
+        return
+    }
+}
+
+pub fn each_corner(m: Model, mut out: Scene) {
+    if m.items.is_empty() {
+        for k in m.tris { if k.to_u64() < m.verts.len() { out.corner(m.verts[k.to_u64()]) } }
+        return
+    }
+    for it in m.items { place(m, it, it.xf, 0, mut out) }
+}
+
+// Drawing
+
+/// Two passes over the same triangles: the first measures, the second draws.
+pub struct Scene {
+    pub size: u32
+    pub measuring: bool = true
+    pub lo: V3 = V3 { x: 1.0e30, y: 1.0e30, z: 1.0e30 }
+    pub hi: V3 = V3 { x: -1.0e30, y: -1.0e30, z: -1.0e30 }
+    pub depth: Vec<f32> = []
+    pub rgba: Vec<u8> = []
+    pub held: Vec<V3> = []
+    pub drawn: u64 = 0
+}
+
+/// Camera from the front right, a little above. `x` is right, `y` is down, `z` is towards the eye.
+priv fn view(p: V3) -> V3 {
+    let ca: f32 = 0.8480481
+    let sa: f32 = 0.52991927
+    let ce: f32 = 0.8829476
+    let se: f32 = 0.46947157
+    let rx = p.x * ca + p.y * sa
+    let ry = p.y * ca - p.x * sa
+    V3 { x: rx, y: 0.0 - (p.z * ce + ry * se), z: p.z * se - ry * ce }
+}
+
+pub fn Scene.corner(mut s: Scene, p: V3) {
+    let q = view(p)
+    if s.measuring {
+        if !(std.f32.abs(q.x) < 1.0e9 && std.f32.abs(q.y) < 1.0e9 && std.f32.abs(q.z) < 1.0e9) { return }
+        if q.x < s.lo.x { s.lo.x = q.x }
+        if q.y < s.lo.y { s.lo.y = q.y }
+        if q.x > s.hi.x { s.hi.x = q.x }
+        if q.y > s.hi.y { s.hi.y = q.y }
+        return
+    }
+    s.held.push(q)
+    if s.held.len() == 3 {
+        let a = s.held[0]
+        let b = s.held[1]
+        let c = s.held[2]
+        s.held.clear()
+        s.triangle(a, b, c)
+    }
+}
+
+pub fn Scene.begin_drawing(mut s: Scene) -> bool {
+    if s.lo.x > s.hi.x { return false }
+    let n = s.size.to_u64() * s.size.to_u64()
+    s.depth = Vec.filled<f32>(n, -1.0e30)
+    s.rgba = Vec.filled<u8>(n * 4, 0)
+    s.measuring = false
+    true
+}
+
+priv fn Scene.triangle(mut s: Scene, a0: V3, b0: V3, c0: V3) {
+    let w = s.hi.x - s.lo.x
+    let h = s.hi.y - s.lo.y
+    let span = std.num.max<f32>(std.num.max<f32>(w, h), 1.0e-6)
+    let px = s.size.to_f32()
+    let k = px * 0.94 / span
+    let ox = (px - w * k) * 0.5 - s.lo.x * k
+    let oy = (px - h * k) * 0.5 - s.lo.y * k
+    let a = V3 { x: a0.x * k + ox, y: a0.y * k + oy, z: a0.z * k }
+    let b = V3 { x: b0.x * k + ox, y: b0.y * k + oy, z: b0.z * k }
+    let c = V3 { x: c0.x * k + ox, y: c0.y * k + oy, z: c0.z * k }
+    let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    if !(std.f32.abs(area) > 1.0e-9) { return }
+    let ux = b.x - a.x; let uy = b.y - a.y; let uz = b.z - a.z
+    let vx = c.x - a.x; let vy = c.y - a.y; let vz = c.z - a.z
+    let nx = uy * vz - uz * vy
+    let ny = uz * vx - ux * vz
+    let nz = ux * vy - uy * vx
+    let len = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+    if !(len > 0.0) { return }
+    // Many models have flipped faces, so light whichever side faces the camera.
+    let f: f32 = if nz < 0.0 { -1.0 / len } else { 1.0 / len }
+    let key = std.num.max<f32>(0.0, (nx * -0.45 + ny * -0.65 + nz * 0.61) * f)
+    let fill = std.num.max<f32>(0.0, (nx * 0.75 + ny * -0.1 + nz * 0.65) * f)
+    let light = std.num.min<f32>(1.0, 0.16 + key * 0.68 + fill * 0.22)
+    let r = (238.0 * light).to_u8()
+    let g = (226.0 * light).to_u8()
+    let bl = (208.0 * light).to_u8()
+    let x0 = std.num.max<f32>(0.0, std.num.min<f32>(a.x, std.num.min<f32>(b.x, c.x)) - 0.5).to_u64()
+    let y0 = std.num.max<f32>(0.0, std.num.min<f32>(a.y, std.num.min<f32>(b.y, c.y)) - 0.5).to_u64()
+    let last = s.size.to_u64() - 1
+    let x1 = std.num.min<u64>(last, std.num.max<f32>(0.0, std.num.max<f32>(a.x, std.num.max<f32>(b.x, c.x)) + 0.5).to_u64())
+    let y1 = std.num.min<u64>(last, std.num.max<f32>(0.0, std.num.max<f32>(a.y, std.num.max<f32>(b.y, c.y)) + 0.5).to_u64())
+    let inv = 1.0 / area
+    for y in y0..=y1 {
+        let py = y.to_f32() + 0.5
+        for x in x0..=x1 {
+            let qx = x.to_f32() + 0.5
+            let wb = ((qx - a.x) * (c.y - a.y) - (py - a.y) * (c.x - a.x)) * inv
+            let wc = ((b.x - a.x) * (py - a.y) - (b.y - a.y) * (qx - a.x)) * inv
+            let wa = 1.0 - wb - wc
+            if wa < -0.0001 || wb < -0.0001 || wc < -0.0001 { continue }
+            let z = wa * a.z + wb * b.z + wc * c.z
+            let at = y * s.size.to_u64() + x
+            if z <= s.depth[at] { continue }
+            s.depth[at] = z
+            let o = at * 4
+            s.rgba[o] = r
+            s.rgba[o + 1] = g
+            s.rgba[o + 2] = bl
+            s.rgba[o + 3] = 255
+        }
+    }
+    s.drawn += 1
+}
+
+const DRAW_PX: u32 = 1800
+const OUT_PX: u32 = 900
+
+priv fn finish(move s: Scene) -> Option<Vec<u8>> {
+    if s.drawn == 0 { return .None }
+    let big = image.Image { w: s.size, h: s.size, pixels: move s.rgba }
+    let small = image.resample(big, OUT_PX, OUT_PX, .Box) catch { _ => return .None }
+    (try image.png_encode(small)).ok()
+}
+
+priv fn stl_corners(b: [u8], n: u64, mut s: Scene) {
+    for t in 0..n {
+        let at = 84 + t * 50 + 12
+        for k in 0..3u64 {
+            s.corner(V3 { x: f32_at(b, at + k * 12), y: f32_at(b, at + k * 12 + 4), z: f32_at(b, at + k * 12 + 8) })
+        }
+    }
+}
+
+pub fn draw_stl(b: [u8]) -> Option<Vec<u8>> {
+    let s = Scene { size: DRAW_PX }
+    if stl_count(b) is .Some(n) {
+        stl_corners(b, n, mut s)
+        if !s.begin_drawing() { return .None }
+        stl_corners(b, n, mut s)
+        return finish(move s)
+    }
+    let m = Model {}
+    read_ascii_stl(b, mut m)
+    draw_model(m)
+}
+
+pub fn draw_model(m: Model) -> Option<Vec<u8>> {
+    let s = Scene { size: DRAW_PX }
+    each_corner(m, mut s)
+    if !s.begin_drawing() { return .None }
+    each_corner(m, mut s)
+    finish(move s)
+}
+
+/// The slicer's own picture, best first. Skips the tiny and technical ones.
+pub fn best_picture(names: Vec<str>) -> Option<str> {
+    for want in ["Metadata/plate_1.png", "Metadata/thumbnail.png", "Auxiliaries/.thumbnails/thumbnail_3mf.png", "Auxiliaries/.thumbnails/thumbnail_middle.png", "Thumbnails/thumbnail.png"] {
+        for n in names { if n == want { return .Some(n.clone()) } }
+    }
+    for n in names {
+        let l = std.text.lower(n)
+        if l.ends_with(".png") && l.contains("thumbnail") { return .Some(n.clone()) }
+    }
+    .None
+}
+
+/// Slicers save pictures with no background. Black plastic would vanish on Cull's dark card, so it gets a light one.
+priv fn on_backdrop(pic: image.Image) -> Option<Vec<u8>> {
+    let sum: u64 = 0
+    let n: u64 = 0
+    let i: u64 = 0
+    while i + 3 < pic.pixels.len() {
+        if pic.pixels[i + 3] > 128 { sum += pic.pixels[i].to_u64() + pic.pixels[i + 1].to_u64() + pic.pixels[i + 2].to_u64(); n += 3 }
+        i += 4
+    }
+    if n == 0 { return .None }
+    if sum / n >= 70 { return (try image.png_encode(pic)).ok() }
+    let flat = image.flatten_rgba(pic, 0xb9b7b2) catch { _ => return .None }
+    (try image.png_encode(flat)).ok()
+}
+
+priv fn unzip(args: Vec<str>) -> std.sys.Command {
+    let c = std.sys.command("/usr/bin/unzip")
+    c.args = args.clone()
+    c
+}
+
+priv fn read_3mf(path: str) -> Option<Vec<u8>> needs { std.sys.Process } {
+    let list = std.sys.Process.run(unzip(["-Z1", path.clone()])) catch { _ => return .None }
+    let names = list.stdout.lines()
+    if best_picture(names) is .Some(n) {
+        let got = std.sys.run_bytes(unzip(["-p", path.clone(), n]), 32_000_000) catch { _ => return .None }
+        if (try image.decode(got.stdout, image.Caps.default())).ok() is .Some(pic) { return on_backdrop(pic) }
+    }
+    let m = Model {}
+    for n in names {
+        if !std.text.lower(n).ends_with(".model") { continue }
+        let c = std.sys.spawn_io(unzip(["-p", path.clone(), n.clone()]), std.sys.SpawnOptions.piped()) catch { _ => return .None }
+        let buf = std.bytes.Bytes.with_capacity(1_048_576)
+        loop {
+            let got = c.read_stdout_some(mut buf) ?? 0
+            if got == 0 { break }
+            if buf.len() < 262_144 { continue }
+            let used = feed(mut m, buf.view_of(), n)
+            buf.consume(used)
+        }
+        let _ = feed(mut m, buf.view_of(), n)
+        let _ = try c.wait()
+    }
+    draw_model(m)
+}
+
+/// `Cull --render IN OUT`. Returns `.None` when these arguments are not for the renderer.
+pub fn cli() -> Option<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let a = std.os.args()
+    if a.len() != 3 || a[0] != "--render" { return .None }
+    let png: Option<Vec<u8>> = if std.text.lower(a[1]).ends_with(".3mf") { read_3mf(a[1]) } else {
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(a[1])) catch { _ => return .Some(1) }
+        let out = draw_stl(map.view_of())
+        let _ = try map.close()
+        move out
+    }
+    let .Some(bytes) = png else { return .Some(1) }
+    if (try std.sys.Fs.write(a[2], bytes)).is_ok() { .Some(0) } else { .Some(1) }
+}

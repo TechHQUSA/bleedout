@@ -1,0 +1,412 @@
+/// The screens. Colours come from `theme.blood`: red cuts, bone keeps.
+namespace cull
+
+priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+priv fn type_style(size: f32, face: u8, color: u32) -> ui.Style {
+    ui.Style { font: ui.Font { tabular_digits: true, ..ui.Font.sized(size, face) }, color: .Some(rgb(color)) }
+}
+
+priv fn button_style(bg: u32, hi: u32) -> ui.Style {
+    ui.Style {
+        bg: .Some(rgb(bg)), hover_bg: .Some(rgb(hi)), pressed_bg: .Some(rgb(hi)), radius: 9.0
+        pad: ui.Insets.xy(18.0, 10.0), color: .Some(rgb(if bg == BONE { INK } else { TEXT }))
+        font: ui.Font.aligned(14.0, ui.FACE_SEMIBOLD, .Center)
+    }
+}
+
+priv fn pic_of(pics: Vec<Pic>, ix: u64) -> Option<Pic> {
+    for p in pics { if p.ix == ix { return .Some(p) } }
+    .None
+}
+
+priv fn fitted(p: Pic, w: f32, h: f32) -> ui.Size {
+    let k = std.num.min<f32>(std.num.min<f32>(w / p.w, h / p.h), 1.0)
+    ui.Size { w: p.w * k, h: p.h * k }
+}
+
+priv fn face_of(s: State, pics: Vec<Pic>, ix: u64, w: f32, h: f32, icon: f32, mut v: ui.View<Msg>) {
+    let pic = pic_of(pics, ix)
+    if pic is .Some(p) && !p.failed {
+        v.image_styled("pic", fitted(p, w, h), p.image, v.style(ui.Style { radius: 4.0 }))
+    } else {
+        v.icon("icon", s.items[ix].path, ui.Size { w: icon, h: icon }, ui.IconSpec { kind: .File, tint: .Native { alpha: 1.0 } })
+        if pic is .None && icon > 100.0 && has_preview(s.items[ix].name) {
+            v.text("wait", if is_model(s.items[ix].name) { "Drawing the model" } else { "Loading the preview" }, v.style(type_style(13.0, ui.FACE_REGULAR, SOFT)))
+        }
+    }
+}
+
+priv fn stamp(mut v: ui.View<Msg>, key: str, word: str, color: u32, strength: f32) {
+    let plate = v.style(ui.Style { bg: .Some(rgb(color)), radius: 8.0, pad: ui.Insets.xy(16.0, 8.0), opacity: strength })
+    v.row(key, ui.Box { w: .Hug, style: plate }) { mut v =>
+        v.text("word", word, v.style(type_style(22.0, ui.FACE_BOLD, if color == BONE { INK } else { TEXT })))
+    }
+}
+
+priv fn card(s: State, ix: u64, live: bool, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let it = s.items[ix]
+    let slot = ui.Box { h: .Fill, align: .Center, justify: .Center }
+    let dest = s.dest(type_key(it))
+    v.col("slot$ix", slot) { mut v =>
+        let shell = v.style(ui.Style {
+            bg: .Some(rgb(CARD)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 14.0, clip_children: true
+            shadow_blur: 24.0, shadow_dy: 10.0, shadow_alpha: 0.35
+        })
+        v.col("card", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: shell }) { mut v =>
+            v.stack("face", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(MATTE)) }) }) { mut v =>
+                v.col("mid", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    face_of(s, s.pics, ix, w - 32.0, h - if s.items[ix].twin == 0 { 108.0 } else { 130.0 }, 128.0, mut v)
+                }
+                if live && s.drag != 0.0 {
+                    let k = ui.clamp01(std.f32.abs(s.drag) / DECIDE_AT)
+                    v.row("stamps", ui.Box { pad: ui.Insets.all(18.0), justify: if s.drag < 0.0 { .End } else { .Start } }) { mut v =>
+                        if s.drag < 0.0 { stamp(mut v, "cut", "Cut", RED, k) } else { stamp(mut v, "keep", if dest.is_empty() { "Keep" } else { "Move to ${shorten(folder_name(dest), 24)}" }, BONE, k) }
+                    }
+                }
+            }
+            v.col("facts", ui.Box { gap: 4.0, pad: ui.Insets.xy(18.0, 14.0) }) { mut v =>
+                v.text("name", shorten(it.name, (w / 9.0).to_u64()), v.style(type_style(15.0, ui.FACE_SEMIBOLD, TEXT)))
+                let place = if it.source == .Screenshots { "Screenshot" } else { "Download" }
+                v.text("meta", if dest.is_empty() { "${human(it.size)}   $place   ${day(it.mtime)}" } else { "${human(it.size)}   $place   ${day(it.mtime)}   Keep moves it to ${folder_name(dest)}" }, v.style(type_style(13.0, ui.FACE_REGULAR, SOFT)))
+                let note = s.copy_note(ix)
+                if !note.is_empty() { v.text("copy", note, v.style(type_style(13.0, ui.FACE_MEDIUM, BONE))) }
+            }
+        }
+        if live {
+            v.on_drag { ev => match ev.kind {
+                .Start => .None
+                .Move => .Some(Msg.Drag { dx: ev.dx })
+                .End => .Some(Msg.Drop { dx: ev.dx })
+                .Cancel => .Some(Msg.DragCancel)
+            } }
+            v.on_input { move e => match e.kind {
+                .Wheel { dx, .. } => if dx != 0.0 { .Send(Msg.Wheel { dx, t: e.time_ns }) } else { .Pass }
+                _ => .Pass
+            } }
+        }
+    }
+}
+
+priv fn day(ns: i64) -> str { std.time.format_date(std.time.utc(std.time.Timestamp { ns }).date) }
+
+priv fn filter_button(mut v: ui.View<Msg>, s: State, key: str, word: str, f: Filter) {
+    let on = s.filter == f
+    let st = ui.Style {
+        bg: .Some(if on { rgb(LINE) } else { ui.Color.clear() }), hover_bg: .Some(rgb(LINE)), radius: 7.0
+        pad: ui.Insets.xy(12.0, 6.0), color: .Some(rgb(if on { TEXT } else { SOFT }))
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+    }
+    v.button_styled(key, word, v.style(st), .Filter { to: f })
+}
+
+priv fn message(mut v: ui.View<Msg>, title: str, body: str) {
+    v.text("title", title, v.style(ui.Style { text_align: .Some(.Center), ..type_style(24.0, ui.FACE_SEMIBOLD, TEXT) }))
+    v.text("body", body, v.style(ui.Style { text_align: .Some(.Center), ..type_style(15.0, ui.FACE_REGULAR, SOFT) }))
+}
+
+/// Short progress for the main screen, or "" when there is nothing to say.
+priv fn move_label(s: State) -> str {
+    let m = s.mover
+    if m.running() { "Moving ${m.moved + m.stuck.len()} of ${m.total}" }
+    else if !m.stuck.is_empty() { "${files(m.stuck.len())} not moved" } else { "" }
+}
+
+priv fn draw_swipe(s: State, mut v: ui.View<Msg>) {
+    let vw = v.width()
+    let vh = v.height()
+    let cuts = s.count(.Cut)
+    let pending = cuts + s.moves()
+    // Fixed height and equal sides, so nothing moves when the review button appears.
+    v.row("top", ui.Box { h: .Fixed { pt: 52.0 }, align: .Center, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+        v.row("start", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.text("left", "${s.left()} left, ${human(s.left_bytes())}", v.style(type_style(14.0, ui.FACE_MEDIUM, TEXT)))
+            let groups = s.find_copies()
+            let extra = s.unmarked(groups)
+            if extra == 0 && !groups.is_empty() { v.button_styled("copies", "✓ Duplicates", v.style(button_style(WOUND, LINE_HI)), .Copies) }
+            if extra > 0 { v.button_styled("copies", if extra == 1 { "1 duplicate" } else { "$extra duplicates" }, v.style(button_style(LINE, LINE_HI)), .Copies) }
+        }
+        v.row("filters", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+            filter_button(mut v, s, "all", "Everything", .All)
+            filter_button(mut v, s, "shots", "Screenshots", .Screenshots)
+            filter_button(mut v, s, "downs", "Downloads", .Downloads)
+        }
+        v.row("end", ui.Box { align: .Center, justify: .End, gap: 8.0 }) { mut v =>
+            v.button_styled("folders", "Settings", v.style(button_style(LINE, LINE_HI)), .Folders)
+            if pending > 0 { v.button_styled("review", "Review ${files(pending)}", v.style(button_style(LINE, LINE_HI)), .Review) }
+        }
+    }
+    let w = std.num.max<f32>(300.0, std.num.min<f32>(vw - 120.0, 820.0))
+    let h = std.num.max<f32>(260.0, vh - TITLE_STRIP - 158.0)
+    v.stack("stage", ui.Box { h: .Fill }) { mut v =>
+        if s.current() is .Some(ix) {
+            if s.ahead(1) is .Some(next) { card(s, next, false, w, h, mut v) }
+            card(s, ix, true, w, h, mut v)
+        } else {
+            v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0, pad: ui.Insets.xy(80.0, 0.0) }) { mut v =>
+                if !s.problem.is_empty() { message(mut v, "Cull needs permission", s.problem) }
+                else if pending > 0 {
+                    message(mut v, "That's the whole pile", "Check ${files(pending)}, then finish.")
+                    v.button_styled("go", "Review ${files(pending)}", v.style(button_style(BONE, BONE_HI)), .Review)
+                } else {
+                    message(mut v, "Nothing left to sort", "New downloads and screenshots will show up the next time you open Cull.")
+                    if s.count(.Keep) > 0 { v.button_styled("again", "Go through kept files again", v.style(button_style(LINE, LINE_HI)), .Recheck) }
+                }
+            }
+        }
+        if s.flying is .Some(out) { if out < s.items.len() { card(s, out, false, w, h, mut v) } }
+    }
+    // Equal sides, so the main buttons stay centered when the progress button appears.
+    v.row("bottom", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(22.0, 18.0) }) { mut v =>
+        v.row("status", ui.Box { align: .Center }) { mut v =>
+            let label = move_label(s)
+            if !label.is_empty() { v.button_styled("progress", label, v.style(button_style(LINE, LINE_HI)), .Progress) }
+        }
+        v.row("keys", ui.Box { w: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+            v.button_styled("cut", "←  Cut", v.style(button_style(RED, RED_HI)), .Cut)
+            v.button_styled("undo", "Undo", v.style(button_style(LINE, LINE_HI)), .Undo)
+            v.button_styled("look", "Quick Look", v.style(button_style(LINE, LINE_HI)), .Look)
+            v.button_styled("keep", "Keep  →", v.style(button_style(BONE, BONE_HI)), .Keep)
+        }
+        v.row("balance", ui.Box {}) { mut v => }
+    }
+    v.key(.Left, ui.Mods {}, .Cut)
+    v.key(.Right, ui.Mods {}, .Keep)
+    v.key(.Up, ui.Mods {}, .Undo)
+    v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, .Undo)
+    v.key(.Space, ui.Mods {}, .Look)
+}
+
+const TILE: f32 = 168.0
+
+
+priv fn tile(s: State, ix: u64, mut v: ui.View<Msg>) {
+    let it = s.items[ix]
+    let cut = it.verdict == .Cut
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(CARD)), hover_bg: .Some(rgb(LINE)), radius: 10.0, border_w: 2.0
+        border: .Some(rgb(if cut { RED } else { BONE })), pad: ui.Insets.all(10.0)
+    })
+    v.col("t$ix", ui.Box { w: .Fixed { pt: TILE }, h: .Fixed { pt: 186.0 }, gap: 5.0, style: st }) { mut v =>
+        v.on_click(.Toggle { ix })
+        v.col("face", ui.Box { h: .Fixed { pt: 104.0 }, align: .Center, justify: .Center }) { mut v =>
+            face_of(s, s.thumbs, ix, TILE - 20.0, 104.0, 64.0, mut v)
+        }
+        v.text("name", shorten(it.name, 21), v.style(type_style(12.0, ui.FACE_MEDIUM, TEXT)))
+        v.text("size", human(it.size), v.style(type_style(12.0, ui.FACE_REGULAR, SOFT)))
+        let dest = s.dest(type_key(it))
+        let fate = if cut { "To Trash" } else if s.will_move(ix) { "To ${shorten(folder_name(dest), 16)}" } else { "Stays put" }
+        v.text("state", fate, v.style(type_style(12.0, ui.FACE_MEDIUM, if cut { RED_TEXT } else { BONE })))
+    }
+}
+
+priv fn finish_label(cuts: u64, moves: u64, bytes: u64) -> str {
+    if moves == 0 { return "Move ${files(cuts)} to Trash, ${human(bytes)}" }
+    if cuts == 0 { return "Move ${files(moves)} to ${if moves == 1 { "its folder" } else { "their folders" }}" }
+    "Trash $cuts and move $moves"
+}
+
+priv fn draw_review(s: State, mut v: ui.View<Msg>) {
+    let vw = v.width()
+    let cuts = s.count(.Cut)
+    let moves = s.moves()
+    v.row("top", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 22.0, top: 4.0, right: 22.0, bottom: 14.0 } }) { mut v =>
+        v.col("words", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+            v.text("h", "Check before you finish", v.style(type_style(18.0, ui.FACE_SEMIBOLD, TEXT)))
+            v.text("p", "Click a file to switch it between Trash and keep.", v.style(type_style(13.0, ui.FACE_REGULAR, SOFT)))
+        }
+        v.row("acts", ui.Box { w: .Hug, gap: 10.0 }) { mut v =>
+            v.button_styled("back", "Back", v.style(button_style(LINE, LINE_HI)), .Back)
+            if cuts + moves > 0 {
+                let st = if cuts > 0 { button_style(RED, RED_HI) } else { button_style(BONE, BONE_HI) }
+                v.button_styled("finish", finish_label(cuts, moves, s.cut_bytes()), v.style(st), .Finish)
+            }
+        }
+    }
+    let all = s.review.view_of()
+    let cols = std.num.max<u64>(1, ((vw - 44.0 + 12.0) / (TILE + 12.0)).to_u64())
+    v.scroll("list", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(22.0, 8.0) }) { mut v =>
+        let at: u64 = 0
+        while at < all.len() {
+            v.row_ix(at / cols, ui.Box { gap: 12.0 }) { mut v =>
+                for i in at..std.num.min<u64>(at + cols, all.len()) { tile(s, all[i], mut v) }
+            }
+            at += cols
+        }
+    }
+    v.key(.Escape, ui.Mods {}, .Back)
+}
+
+priv fn small_button(bg: u32, hi: u32) -> ui.Style {
+    ui.Style { radius: 7.0, pad: ui.Insets.xy(11.0, 5.0), font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center), ..button_style(bg, hi) }
+}
+
+/// One file in a group. A marked copy gets a red badge, a blood-red row and faded text.
+/// Every row keeps the same height, so marking one never moves the others.
+priv fn copy_line(s: State, group: u64, ix: u64, keep: bool, max: u64, mut v: ui.View<Msg>) {
+    let cut = !keep && s.items[ix].verdict == .Cut
+    let st = v.style(ui.Style { radius: 7.0, pad: ui.Insets.xy(10.0, 0.0), bg: if cut { .Some(rgb(WOUND)) } else { .None } })
+    v.row("f$ix", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: 12.0, style: st }) { mut v =>
+        v.row("state", ui.Box { w: .Fixed { pt: 62.0 }, align: .Center }) { mut v =>
+            if cut {
+                v.row("badge", ui.Box { w: .Hug, style: v.style(ui.Style { bg: .Some(rgb(RED)), radius: 6.0, pad: ui.Insets.xy(8.0, 3.0) }) }) { mut v =>
+                    v.text("w", "✓ Cut", v.style(type_style(12.0, ui.FACE_BOLD, TEXT)))
+                }
+            } else {
+                v.text("w", if keep { "Keep" } else { "Copy" }, v.style(type_style(13.0, ui.FACE_SEMIBOLD, if keep { BONE } else { SOFT })))
+            }
+        }
+        let fade: f32 = if cut { 0.62 } else { 1.0 }
+        // Takes all the free width, so the buttons line up at the right edge.
+        v.row("file", ui.Box { w: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+            v.text("n", shorten(s.items[ix].name, max), v.style(ui.Style { opacity: fade, ..type_style(13.0, ui.FACE_MEDIUM, TEXT) }))
+            v.text("d", day(s.items[ix].mtime), v.style(type_style(12.0, ui.FACE_REGULAR, SOFT)))
+        }
+        v.row("acts", ui.Box { w: .Fixed { pt: 168.0 }, align: .Center, justify: .End, gap: 6.0 }) { mut v =>
+            if !keep {
+                v.button_styled("swap", "Keep this", v.style(small_button(LINE, LINE_HI)), .KeepThis { group, ix })
+                if cut { v.button_styled("mark", "Undo", v.style(small_button(LINE, LINE_HI)), .MarkCopy { group, ix }) }
+                else { v.button_styled("mark", "Cut", v.style(small_button(RED, RED_HI)), .MarkCopy { group, ix }) }
+            }
+        }
+    }
+}
+
+priv fn draw_copies(s: State, mut v: ui.View<Msg>) {
+    let n = s.unmarked(s.copies)
+    let all = extra_count(s.copies)
+    v.row("top", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 22.0, top: 4.0, right: 22.0, bottom: 14.0 } }) { mut v =>
+        v.col("words", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+            let title = if n == 0 { "All done, ${human(s.extra_bytes(s.copies))} marked" }
+                else if n < all { "${all - n} of $all extra copies marked" }
+                else { "${if n == 1 { "1 extra copy" } else { "$n extra copies" }}, ${human(s.extra_bytes(s.copies))}" }
+            v.text("h", title, v.style(type_style(18.0, ui.FACE_SEMIBOLD, TEXT)))
+            v.text("p", if n < all { "Marked files go to the Trash after you review them." } else { "The files in each group are identical." }, v.style(type_style(13.0, ui.FACE_REGULAR, SOFT)))
+        }
+        v.row("acts", ui.Box { w: .Hug, gap: 10.0 }) { mut v =>
+            v.button_styled("back", "Back", v.style(button_style(LINE, LINE_HI)), .Back)
+            if n < all { v.button_styled("review", "Review ${files(s.count(.Cut) + s.moves())}", v.style(if n == 0 { button_style(RED, RED_HI) } else { button_style(LINE, LINE_HI) }), .Review) }
+            if n > 0 { v.button_styled("cut", if n == 1 { "Cut the last copy" } else { "Cut all $n" }, v.style(button_style(RED, RED_HI)), .CutCopies) }
+        }
+    }
+    let wide = ((v.width() - 600.0) / 7.8).to_u64()
+    v.scroll("groups", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.xy(22.0, 8.0) }) { mut v =>
+        for g in 0..s.copies.len() {
+            let keep = s.copies[g].keep
+            let handled = s.group_done(s.copies[g])
+            let st = v.style(ui.Style { bg: .Some(rgb(if handled { MATTE } else { CARD })), border_w: 1.0, border: .Some(rgb(if handled { RED } else { LINE })), radius: 10.0, pad: ui.Insets.all(12.0) })
+            v.row_ix(g, ui.Box { align: .Center, gap: 14.0, style: st }) { mut v =>
+                v.col("face", ui.Box { w: .Fixed { pt: 84.0 }, h: .Fixed { pt: 72.0 }, align: .Center, justify: .Center }) { mut v =>
+                    face_of(s, s.thumbs, keep, 84.0, 72.0, 52.0, mut v)
+                }
+                v.col("files", ui.Box { gap: 3.0 }) { mut v =>
+                    copy_line(s, g, keep, true, wide, mut v)
+                    for x in s.copies[g].extra { copy_line(s, g, x, false, wide, mut v) }
+                }
+                v.row("size", ui.Box { w: .Fixed { pt: 72.0 }, justify: .End }) { mut v =>
+                    v.text("bytes", human(s.items[keep].size), v.style(type_style(13.0, ui.FACE_REGULAR, SOFT)))
+                }
+            }
+        }
+    }
+    v.key(.Escape, ui.Mods {}, .Back)
+}
+
+priv fn draw_folders(s: State, mut v: ui.View<Msg>) {
+    v.row("top", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 22.0, top: 4.0, right: 22.0, bottom: 14.0 } }) { mut v =>
+        v.col("words", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+            v.text("h", "Settings", v.style(type_style(18.0, ui.FACE_SEMIBOLD, TEXT)))
+            v.text("p", "Files you keep move to the folder for their type when you finish.", v.style(type_style(13.0, ui.FACE_REGULAR, SOFT)))
+        }
+        v.button_styled("back", "Done", v.style(button_style(BONE, BONE_HI)), .Back)
+    }
+    let wide = ((v.width() - 460.0) / 7.5).to_u64()
+    v.scroll("types", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(22.0, 8.0) }) { mut v =>
+        let card_st = v.style(ui.Style { bg: .Some(rgb(CARD)), radius: 10.0, pad: ui.Insets.xy(16.0, 10.0) })
+        v.row("blood", ui.Box { h: .Fixed { pt: 60.0 }, align: .Center, gap: 12.0, style: card_st }) { mut v =>
+            v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                v.text("k", "Blood effects", v.style(type_style(14.0, ui.FACE_SEMIBOLD, TEXT)))
+                v.text("n", if s.gore.off { "Off. No drips and no splashes." } else { "Drips along the top and a splash when you cut." }, v.style(type_style(12.0, ui.FACE_REGULAR, SOFT)))
+            }
+            v.button_styled("switch", if s.gore.off { "Turn on" } else { "Turn off" }, v.style(button_style(LINE, LINE_HI)), .Blood { on: s.gore.off })
+        }
+        for i in 0..s.types.len() {
+            let t = s.types[i]
+            let dest = s.dest(t.key)
+            let st = v.style(ui.Style { bg: .Some(rgb(CARD)), radius: 10.0, pad: ui.Insets.xy(16.0, 10.0) })
+            v.row_ix(i, ui.Box { h: .Fixed { pt: 60.0 }, align: .Center, gap: 12.0, style: st }) { mut v =>
+                v.col("type", ui.Box { w: .Fixed { pt: 130.0 }, gap: 3.0 }) { mut v =>
+                    v.text("k", type_name(t.key), v.style(type_style(14.0, ui.FACE_SEMIBOLD, TEXT)))
+                    v.text("n", "${files(t.count)}, ${human(t.bytes)}", v.style(type_style(12.0, ui.FACE_REGULAR, SOFT)))
+                }
+                v.row("where", ui.Box { align: .Center }) { mut v =>
+                    v.text("d", if dest.is_empty() { "Stays where it is" } else { shorten(dest, wide) }, v.style(type_style(13.0, ui.FACE_REGULAR, if dest.is_empty() { SOFT } else { TEXT })))
+                }
+                if !dest.is_empty() { v.button_styled("clear", "Remove", v.style(button_style(LINE, LINE_HI)), .Unpick { slot: i }) }
+                v.button_styled("pick", if dest.is_empty() { "Choose folder" } else { "Change" }, v.style(button_style(LINE, LINE_HI)), .Pick { slot: i })
+            }
+        }
+    }
+    v.key(.Escape, ui.Mods {}, .Back)
+}
+
+priv fn names_of(list: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..std.num.min<u64>(4, list.len()) { if i > 0 { out.push(", ") }; out.push(shorten(list[i], 32)) }
+    if list.len() > 4 { out.push(" and ${list.len() - 4} more") }
+    out
+}
+
+priv fn draw_done(s: State, mut v: ui.View<Msg>) {
+    let small = v.style(ui.Style { text_align: .Some(.Center), ..type_style(13.0, ui.FACE_REGULAR, SOFT) })
+    v.col("done", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0, pad: ui.Insets.xy(80.0, 0.0) }) { mut v =>
+        if s.screen == .Finishing {
+            message(mut v, "Moving ${files(s.trashed + s.to_trash.len())} to the Trash", "${s.trashed} done")
+            return
+        }
+        let m = s.mover
+        let where = if m.moved == 1 { "its folder" } else { "their folders" }
+        let title = if s.trashed > 0 { "${files(s.trashed)} moved to the Trash" }
+            else if m.running() { "Moving your files" }
+            else if m.moved > 0 { "${files(m.moved)} moved to $where" } else { "Nothing was moved" }
+        let freed = s.trashed_bytes + m.moved_bytes
+        message(mut v, title, if freed > 0 { "Empty the Trash to get ${human(freed)} back." } else if m.running() { "The originals stay here until each copy is checked." } else { "Nothing left this Mac." })
+        if m.running() {
+            let done = m.moved + m.stuck.len()
+            let part = if m.total_bytes == 0 { 0.0f32 } else { ui.clamp01(m.moved_bytes.to_f32() / m.total_bytes.to_f32()) }
+            v.row("track", ui.Box { w: .Fixed { pt: 360.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(rgb(LINE)), radius: 3.0 }) }) { mut v =>
+                if part > 0.02 { v.row("fill", ui.Box { w: .Fixed { pt: 360.0 * part }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(rgb(BONE)), radius: 3.0 }) }) { mut v => } }
+            }
+            v.text("moving", "Copying kept files: $done of ${m.total}, ${human(m.moved_bytes)} of ${human(m.total_bytes)}. You can keep sorting while this runs.", small)
+        } else if m.moved > 0 && s.trashed > 0 {
+            v.text("moved", "${files(m.moved)} moved to $where.", small)
+        }
+        for i in 0..m.offline.len() {
+            v.text("off$i", "${folder_name(m.offline[i])} isn't connected. Open it in Finder, then finish again.", small)
+        }
+        if !m.stuck.is_empty() { v.text("stuck", "Kept, but not moved: ${names_of(m.stuck)}", small) }
+        if !s.skipped.is_empty() { v.text("skip", "Not trashed, because they changed or could not be moved: ${names_of(s.skipped)}", small) }
+        v.row("acts", ui.Box { w: .Hug, gap: 10.0, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+            v.button_styled("open", "Open Trash", v.style(button_style(LINE, LINE_HI)), .OpenTrash)
+            v.button_styled("more", "Keep sorting", v.style(button_style(BONE, BONE_HI)), .Back)
+        }
+    }
+    if s.screen == .Done { v.key(.Escape, ui.Mods {}, .Back) }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(BG)) }) }) { mut v =>
+        gore_back(s.gore, mut v)
+        v.col("page", ui.Box { h: .Fill }) { mut v =>
+            v.spacer("title-strip", .Fill, .Fixed { pt: TITLE_STRIP })
+            match s.screen {
+                .Swipe => draw_swipe(s, mut v)
+                .Review => draw_review(s, mut v)
+                .Folders => draw_folders(s, mut v)
+                .Copies => draw_copies(s, mut v)
+                .Finishing | .Done => draw_done(s, mut v)
+            }
+        }
+        gore_front(s.gore, mut v)
+    }
+}

@@ -1,0 +1,179 @@
+namespace cull
+
+priv fn item(name: str, size: u64, source: Source) -> Item {
+    Item { path: "/t/$name", name: name.clone(), size, mtime: 7, inode: size, source }
+}
+
+priv fn sample() -> State {
+    let s = State {}
+    s.items = [item("a.png", 10, .Downloads), item("Screenshot 1.png", 30, .Screenshots), item("c.zip", 20, .Downloads)]
+    s.rebuild_queue()
+    s
+}
+
+test "biggest files come first and filters apply" {
+    let s = sample()
+    assert s.queue == [1, 2, 0]
+    s.filter = .Screenshots
+    s.rebuild_queue()
+    assert s.queue == [1]
+}
+
+test "left cuts, right keeps, undo restores" {
+    let s = sample()
+    let _ = s.decide(.Cut)
+    let _ = s.decide(.Keep)
+    assert s.items[1].verdict == .Cut && s.items[2].verdict == .Keep
+    assert s.cut_bytes() == 30 && s.left() == 1
+    assert s.undo() == .Some(2)
+    assert s.items[2].verdict == .Undecided && s.current() == .Some(2)
+}
+
+test "undo works after the filter changed" {
+    let s = sample()
+    let _ = s.decide(.Cut)
+    s.filter = .Downloads
+    s.rebuild_queue()
+    assert s.undo() == .Some(1)
+    assert s.current() == .Some(1) && s.left() == 3
+}
+
+test "a short drag decides nothing" {
+    let s = sample()
+    let c = ui.Cmds.new<Msg>()
+    on(mut s, .Drop { dx: -60.0 }, mut c)
+    assert s.count(.Undecided) == 3
+    on(mut s, .Drop { dx: -120.0 }, mut c)
+    assert s.items[1].verdict == .Cut
+}
+
+test "one trackpad swipe decides one card" {
+    let s = sample()
+    let c = ui.Cmds.new<Msg>()
+    let t: u64 = 1_000_000_000
+    for _ in 0..40u64 { on(mut s, .Wheel { dx: 30.0, t }, mut c); t += 16_000_000 }
+    assert s.count(.Cut) == 1 && s.left() == 2
+    t += 400_000_000
+    for _ in 0..40u64 { on(mut s, .Wheel { dx: -30.0, t }, mut c); t += 16_000_000 }
+    assert s.count(.Keep) == 1 && s.left() == 1
+}
+
+test "decisions survive a restart, but a changed file comes back" {
+    let s = sample()
+    let _ = s.decide(.Cut)
+    let _ = s.decide(.Keep)
+    let saved = encode(s)
+    let again = sample()
+    again.items[2].size = 21
+    restore(mut again, saved)
+    assert again.items[1].verdict == .Cut
+    assert again.items[2].verdict == .Undecided
+}
+
+test "names, sizes and file kinds" {
+    assert is_screenshot("Screenshot 2026-10-19 at 9.14.57 PM.png") && is_screenshot("Screen Recording x.mov")
+    assert !is_screenshot("invoice.pdf")
+    assert !is_candidate(".DS_Store") && !is_candidate("movie.mp4.crdownload") && is_candidate("a.zip")
+    assert has_preview("A.PNG") && has_preview("x.pdf") && has_preview("part.STL") && !has_quick_look("part.stl") && !has_preview("a.zip") && !has_preview("README")
+    assert human(999) == "999 bytes" && human(1_500_000) == "1.5 MB" && human(4_200_000_000) == "4.2 GB"
+    assert shorten("short.png", 20) == "short.png"
+    assert shorten("a-very-long-file-name-here.png", 16) == "a-very-lon…e.png"
+}
+
+test "each file type has its own folder" {
+    let s = sample()
+    s.items.push(item("bracket.STL", 5, .Downloads))
+    s.items.push(item("photo.png", 4, .Downloads))
+    s.rules = read_rules("stl\t/Volumes/3D/3D Prints\nscreenshot\t/Shots\nbad line\npdf\trelative\n")
+    assert s.rules.len() == 2
+    assert s.dest("stl") == "/Volumes/3D/3D Prints" && s.dest("png") == ""
+    for it in mut s.items { it.verdict = .Keep }
+    assert s.will_move(3) && s.will_move(1)
+    assert !s.will_move(4) && !s.will_move(2)
+    s.items[3].verdict = .Cut
+    assert !s.will_move(3) && s.moves() == 1
+    s.set_dest("screenshot", "")
+    assert s.moves() == 0
+    s.set_dest("png", "/Pics")
+    assert read_rules(encode_rules(s)) == s.rules
+}
+
+test "a file already in its folder is left alone" {
+    let s = sample()
+    s.set_dest("png", "/t")
+    s.items[0].verdict = .Keep
+    assert !s.will_move(0)
+}
+
+priv fn twins() -> State {
+    let s = State {}
+    s.items = [item("part (1).stl", 50, .Downloads), item("part.stl", 50, .Downloads), item("part (2).stl", 50, .Downloads), item("a.png", 9, .Downloads), item("b.png", 9, .Downloads)]
+    s.read_twins("1\t/t/part (1).stl\n1\t/t/part.stl\n1\t/t/part (2).stl\n")
+    s.rebuild_queue()
+    s
+}
+
+test "duplicates keep the original name and cut the rest" {
+    let s = twins()
+    let c = ui.Cmds.new<Msg>()
+    let g = s.find_copies()
+    assert g.len() == 1 && g[0].keep == 1 && extra_count(g) == 2 && s.extra_bytes(g) == 100
+    on(mut s, .Copies, mut c)
+    on(mut s, .KeepThis { group: 0, ix: 2 }, mut c)
+    on(mut s, .CutCopies, mut c)
+    assert s.items[2].verdict == .Undecided && s.items[0].verdict == .Cut && s.items[1].verdict == .Cut
+    assert s.screen == .Copies && s.unmarked(s.copies) == 0 && s.group_done(s.copies[0])
+    assert s.items[3].verdict == .Undecided && s.items[4].verdict == .Undecided
+}
+
+test "a copy you already kept is the one that stays" {
+    let s = twins()
+    s.items[0].verdict = .Keep
+    let g = s.find_copies()
+    assert g[0].keep == 0
+    assert s.copy_note(1) == "Same as part (1).stl, which you kept"
+    s.items[0].verdict = .Cut
+    s.items[2].verdict = .Cut
+    assert s.unmarked(s.find_copies()) == 0 && s.find_copies()[0].keep == 1
+    assert s.copy_note(1) == "You cut the other copy, so this is the last one"
+}
+
+test "only files of the same size are compared" {
+    let s = twins()
+    s.items.push(item("alone.zip", 777, .Downloads))
+    assert !s.suspects().contains("alone.zip") && s.suspects().lines().len() == 5
+}
+
+test "marking a duplicate shows, stays listed, and can be undone" {
+    let s = twins()
+    let c = ui.Cmds.new<Msg>()
+    on(mut s, .Copies, mut c)
+    on(mut s, .MarkCopy { group: 0, ix: 0 }, mut c)
+    assert s.items[0].verdict == .Cut && s.unsaved && s.unmarked(s.copies) == 1 && !s.group_done(s.copies[0])
+    on(mut s, .Back, mut c)
+    on(mut s, .Copies, mut c)
+    assert extra_count(s.copies) == 2 && s.unmarked(s.copies) == 1
+    on(mut s, .MarkCopy { group: 0, ix: 0 }, mut c)
+    assert s.items[0].verdict == .Undecided && s.unmarked(s.copies) == 2
+}
+
+test "the file that stays can never be marked, and swapping moves the mark" {
+    let s = twins()
+    let c = ui.Cmds.new<Msg>()
+    on(mut s, .Copies, mut c)
+    on(mut s, .MarkCopy { group: 0, ix: 1 }, mut c)
+    assert s.items[1].verdict == .Undecided
+    on(mut s, .CutCopies, mut c)
+    on(mut s, .KeepThis { group: 0, ix: 0 }, mut c)
+    assert s.items[0].verdict == .Undecided && s.items[1].verdict == .Cut && s.items[2].verdict == .Cut
+    assert s.copies[0].keep == 0 && s.group_done(s.copies[0])
+}
+
+test "movies never go to qlmanage, which crashes on them" {
+    for name in ["clip.mp4", "Screen Recording.MOV", "a.m4v"] {
+        let c = look_command(item(name, 5, .Downloads))
+        assert c[1].contains("QuickTime Player") && !c[1].contains("qlmanage")
+    }
+    assert look_command(item("a.png", 5, .Downloads))[1].contains("qlmanage")
+    assert look_command(item("setup.dmg", 5, .Downloads))[1].contains("open -R")
+}

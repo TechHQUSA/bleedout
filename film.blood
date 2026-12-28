@@ -1,0 +1,33 @@
+/// Developer tool. Films one cut and one keep: a picture every 50 ms of blood time, however slow the pictures are to save.
+/// Refuses to run without `CULL_HOME`, so it never opens real files.
+namespace cull.film
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { ui.WindowHost, std.sys.Host, ui.desktop.Host.Live, ui.desktop.DesktopSys } {
+        if cull.mesh.cli() is .Some(code) { return code }
+        let .Some(dir) = std.sys.Env.var("CULL_HOME") else { return 1 }
+        let p = cull.places() catch { std.sys.IoError { .. } => return 1 }
+        let s = cull.load(p)
+        let l = cull.Loader {}
+        let r = ui.app.Runner.open<ui.app.Main, cull.Msg>()
+        defer r.close()
+        let clock: u64 = 1_000_000_000
+        let ready = false
+        let n: u64 = 0
+        while r.next(mut s, { s, mut sh => cull.shell(s, mut sh); sh.every("film", std.time.millis(30), .Tick) }, { _, s, mut v => cull.draw(s, mut v) }, cull.on) {
+            let _ = r.with_window(ui.app.MAIN) { mut win => {
+                let _ = cull.pump(p, mut s, mut l, mut win)
+                if ready { let _ = win.screenshot("$dir/film-${1000 + n}.png") }
+            } }
+            if !ready { if cull.busy(s) { r.invalidate(ui.app.MAIN); continue }; ready = true }
+            if n == 2 { let _ = r.send(mut s, ui.app.MAIN, .Cut, cull.on) }
+            if n == 46 { let _ = r.send(mut s, ui.app.MAIN, .Keep, cull.on) }
+            if n >= 62 { break }
+            clock += 50_000_000
+            s.gore.step(clock)
+            r.invalidate(ui.app.MAIN)
+            n += 1
+        }
+    }
+    0
+}

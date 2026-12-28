@@ -1,0 +1,359 @@
+/// Everything that touches the disk: finding files, saving decisions, previews and the Trash.
+namespace cull
+
+pub struct Places {
+    pub home: str
+    pub data: str
+    pub previews: str
+    /// This program's own path, used to start the model renderer.
+    pub exe: str = ""
+    /// False in a test folder, so tests can never reach the real 3D Prints share.
+    pub real: bool = false
+    /// Tests put a stand-in here.
+    pub trash: str = "/usr/bin/trash"
+}
+
+const DEFAULT_RULES: str = "stl\t/Volumes/3D/3D Prints\n3mf\t/Volumes/3D/3D Prints\n"
+
+/// `CULL_HOME` points the app at a test folder instead of the real home.
+pub fn places() -> Places needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let home = std.sys.Env.var("CULL_HOME") ?? (std.sys.Env.var("HOME") ?? "/")
+    let data = "$home/Library/Application Support/Cull"
+    let previews = "$home/Library/Caches/Cull/previews"
+    std.sys.Fs.make_dir_all(data)?
+    clear_previews(previews)
+    std.sys.Fs.make_dir_all(previews)?
+    let exe: str = ""
+    if std.os.argv0_bytes() is .Some(b) { exe = b.to_str() ?? "" }
+    Places { home, data, previews, exe, real: std.sys.Env.var("CULL_HOME") is .None }
+}
+
+pub fn clear_previews(dir: str) needs { std.sys.Fs } {
+    let there = std.sys.Fs.exists(dir) ?? false
+    if there { let _ = try std.sys.Fs.remove_tree(dir) }
+}
+
+priv fn scan_dir(mut out: Vec<Item>, dir: str, only_screenshots: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? {
+        if !(e.kind is .File) || e.hidden || !is_candidate(e.name) { continue }
+        let shot = is_screenshot(e.name)
+        if only_screenshots && !shot { continue }
+        let path = std.path.join(dir, e.name)
+        let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        out.push(Item {
+            path, name: e.name.clone(), size: st.len, mtime: st.modified.ns, inode: st.inode
+            source: if shot { .Screenshots } else { .Downloads }
+        })
+    }
+}
+
+/// Loose files in Downloads, plus screenshots on the Desktop. Folders and other Desktop files stay out.
+pub fn load(p: Places) -> State needs { std.sys.Fs } {
+    let s = State {}
+    scan_dir(mut s.items, "${p.home}/Downloads", false) catch {
+        std.sys.IoError { .. } => { s.problem = "Cull can't read Downloads. Allow it in System Settings > Privacy & Security > Files and Folders, then open Cull again." }
+    }
+    scan_dir(mut s.items, "${p.home}/Desktop", true) catch {
+        std.sys.IoError { .. } => { if s.problem.is_empty() { s.problem = "Cull can't read the Desktop. Allow it in System Settings > Privacy & Security > Files and Folders, then open Cull again." } }
+    }
+    let extra = "${p.home}/Pictures/Screenshots"
+    if std.sys.Fs.exists(extra) ?? false { let _ = try scan_dir(mut s.items, extra, true) }
+    let saved = std.sys.Fs.read_text("${p.data}/decisions.tsv") ?? ""
+    restore(mut s, saved)
+    s.gore.off = (std.sys.Fs.read_text("${p.data}/settings.tsv") ?? "").contains("blood\toff")
+    let rules_file = "${p.data}/folders.tsv"
+    if std.sys.Fs.exists(rules_file) ?? false { s.rules = read_rules(std.sys.Fs.read_text(rules_file) ?? "") }
+    else if p.real { s.rules = read_rules(DEFAULT_RULES) }
+    s.rebuild_queue()
+    s
+}
+
+pub fn save(p: Places, s: State) -> bool needs { std.sys.Fs } {
+    (try std.sys.write_text("${p.data}/decisions.tsv", encode(s))).is_ok()
+}
+
+pub fn save_settings(p: Places, s: State) -> bool needs { std.sys.Fs } {
+    (try std.sys.write_text("${p.data}/settings.tsv", if s.gore.off { "blood\toff\n" } else { "blood\ton\n" })).is_ok()
+}
+
+pub fn save_rules(p: Places, s: State) -> bool needs { std.sys.Fs } {
+    (try std.sys.write_text("${p.data}/folders.tsv", encode_rules(s))).is_ok()
+}
+
+pub fn preview_path(p: Places, it: Item) -> str { "${p.previews}/${it.inode}-${it.mtime}.png" }
+
+const PREVIEW_SH: str = "f=\"$$1\"; o=\"$$2\"; ( d=$$(mktemp -d \"$$o.XXXXXX\") && { /usr/bin/perl -e 'alarm 10; exec @ARGV' /usr/bin/qlmanage -t -s 1200 -o \"$$d\" \"$$f\"; m=$$(ls \"$$d\" | head -n 1); if [ -n \"$$m\" ]; then mv \"$$d/$$m\" \"$$o\"; else : > \"$$o.none\"; fi; rm -rf \"$$d\"; } ) </dev/null >/dev/null 2>&1 &"
+
+const RENDER_SH: str = r#"f="$1"; o="$2"; x="$3"; ( if /usr/bin/perl -e 'alarm 60; exec @ARGV' "$x" --render "$f" "$o.part"; then mv "$o.part" "$o"; else rm -f "$o.part"; : > "$o.none"; fi ) </dev/null >/dev/null 2>&1 &"#
+
+/// Starts a preview in the background: Cull's own renderer for models, Quick Look for the rest. The result appears at `preview_path`.
+pub fn start_preview(p: Places, it: Item) needs { std.sys.Process } {
+    let c = std.sys.command("/bin/sh")
+    c.args = if is_model(it.name) {
+        ["-c", RENDER_SH.clone(), "sh", it.path.clone(), preview_path(p, it), p.exe.clone()]
+    } else {
+        ["-c", PREVIEW_SH.clone(), "sh", it.path.clone(), preview_path(p, it)]
+    }
+    let _: Option<std.sys.Output> = try std.sys.Process.run(c)
+}
+
+pub enum Ready { Waiting, None, Picture(image.Image) }
+
+/// Picks up a finished preview, shrunk to fit `max` pixels when it is larger.
+pub fn take_preview(p: Places, it: Item, max: u32) -> Ready needs { std.sys.Fs } {
+    let path = preview_path(p, it)
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return if std.sys.Fs.exists("$path.none") ?? false { .None } else { .Waiting }
+    }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    let img = image.decode(bytes, image.Caps.default()) catch { _ => return .None }
+    let big = if img.w > img.h { img.w } else { img.h }
+    if big <= max { return .Picture(move img) }
+    let w = std.num.max<u32>(1, img.w * max / big)
+    let h = std.num.max<u32>(1, img.h * max / big)
+    let small = image.resample(img, w, h, .Box) catch { _ => return .None }
+    .Picture(move small)
+}
+
+/// Starts looking for identical files in the background. Returns false when there is nothing to compare.
+pub fn start_copy_scan(p: Places, s: State) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let list = s.suspects()
+    if list.is_empty() || !(try std.sys.write_text("${p.previews}/copies.list", list)).is_ok() { return false }
+    let c = std.sys.command("/bin/sh")
+    c.args = ["-c", r#""$1" --copies "$2" "$3" </dev/null >/dev/null 2>&1 &"#, "sh", p.exe.clone(), "${p.previews}/copies.list", "${p.previews}/copies.done"]
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(c)
+    ran is .Some(_)
+}
+
+/// Picks up the scan's answer. Returns true once it has arrived.
+pub fn take_copies(p: Places, mut s: State) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists("${p.previews}/copies.done") ?? false) { return false }
+    s.read_twins(std.sys.Fs.read_text("${p.previews}/copies.done") ?? "")
+    true
+}
+
+/// Groups files whose contents match, using a 256-bit fingerprint of every byte.
+pub fn group_copies(paths: Vec<str>) -> str needs { std.sys.Fs } {
+    let first: Map<str, u64> = Map.new()
+    let prints: Vec<str> = []
+    let counts: Map<str, u64> = Map.new()
+    for path in paths {
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => { prints.push(""); continue } }
+        let h = std.hash.Blake3.new()
+        h.update(map.view_of())
+        let _ = try map.close()
+        let key: str = ""
+        for b in h.finish() { key.push("${b}.") }
+        counts.insert(key.clone(), (counts.lookup(key) ?? 0) + 1)
+        prints.push(move key)
+    }
+    let out: str = ""
+    let next: u64 = 1
+    for i in 0..paths.len() {
+        if prints[i].is_empty() || (counts.lookup(prints[i]) ?? 0) < 2 { continue }
+        let g = first.lookup(prints[i]) ?? 0
+        if g == 0 { g = next; next += 1; first.insert(prints[i].clone(), g) }
+        out.push("$g\t${paths[i]}\n")
+    }
+    out
+}
+
+/// `Cull --copies LIST OUT`. Returns `.None` when these arguments are not for the scanner.
+pub fn copies_cli() -> Option<u8> needs { std.sys.Env, std.sys.Fs } {
+    let a = std.os.args()
+    if a.len() != 3 || a[0] != "--copies" { return .None }
+    let list = std.sys.Fs.read_text(a[1]) ?? ""
+    if (try std.sys.write_text(a[2], group_copies(list.lines()))).is_ok() { .Some(0) } else { .Some(1) }
+}
+
+/// True only if the file on disk is still exactly the one that was swiped.
+pub fn unchanged(it: Item) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(it.path) catch { std.sys.IoError { .. } => return false }
+    st.kind is .File && st.len == it.size && st.modified.ns == it.mtime && st.inode == it.inode
+}
+
+priv fn to_trash_now(p: Places, s: State, batch: Vec<u64>) needs { std.sys.Process } {
+    let c = std.sys.command(p.trash)
+    for ix in batch { c.args.push(s.items[ix].path.clone()) }
+    let _: Option<std.sys.Output> = try std.sys.Process.run(c)
+}
+
+/// Moves a small batch to the Trash. Each file is checked before the move and again after it.
+pub fn trash_some(p: Places, mut s: State, limit: u64) needs { std.sys.Fs, std.sys.Process } {
+    let batch: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for ix in s.to_trash {
+        if batch.len() >= limit { rest.push(ix); continue }
+        if unchanged(s.items[ix]) { batch.push(ix) } else {
+            s.skipped.push(s.items[ix].name.clone())
+            s.items[ix].verdict = .Undecided
+        }
+    }
+    s.to_trash = move rest
+    if batch.is_empty() { return }
+    to_trash_now(p, s, batch)
+    for ix in batch {
+        if std.sys.Fs.exists(s.items[ix].path) ?? true {
+            s.skipped.push(s.items[ix].name.clone())
+            s.items[ix].verdict = .Undecided
+        } else {
+            s.items[ix].gone = true
+            s.trashed += 1
+            s.trashed_bytes += s.items[ix].size
+        }
+    }
+}
+
+/// Files copied at the same time. More than this only makes a home network queue up.
+const LANES: u64 = 3
+
+/// Copies to a temporary name, compares every byte, then renames. Never overwrites: an identical file already
+/// there counts as done, and a different one with the same name gets a number after it.
+/// Picking the final name happens under a lock, so two copies can't take the same one.
+/// Only this background script touches the share, so a sleeping server can't freeze the window.
+const MOVE_SH: str = r#"s="$1"; d="$2"; n="$3"; st="$4"; lk="$5"; id="$6"; x=-X; [ "$(uname)" = Linux ] && x=-f
+say() { printf '%s\n' "$1" > "$st.tmp" && mv "$st.tmp" "$st"; }
+case "$n" in *.*) b="${n%.*}"; e=".${n##*.}";; *) b="$n"; e="";; esac
+same_there() {
+  k=1; c="$d/$n"
+  while [ -e "$c" ]; do
+    if [ -f "$c" ] && cmp -s "$s" "$c"; then return 0; fi
+    k=$((k+1)); c="$d/$b $k$e"
+  done
+  return 1
+}
+(
+if [ ! -d "$d" ] || [ ! -w "$d" ]; then say offline; exit; fi
+if same_there; then say ok; exit; fi
+t="$d/.cull-$id.partial"; r=failed
+if cp "$x" "$s" "$t" && cmp -s "$s" "$t"; then
+  touch -r "$s" "$t"
+  i=0; until mkdir "$lk" 2>/dev/null; do i=$((i+1)); [ "$i" -gt 600 ] && { rm -f "$t"; say failed; exit; }; sleep 0.1; done
+  if same_there; then r=ok
+  elif mv -n "$t" "$c" && [ ! -e "$t" ] && [ -f "$c" ]; then r=ok; fi
+  rmdir "$lk"
+fi
+rm -f "$t"; say "$r"
+) </dev/null >/dev/null 2>&1 &"#
+
+const TRASH_SH: str = r#"( "$2" "$1"; printf 'done\n' > "$3.tmp" && mv "$3.tmp" "$3" ) </dev/null >/dev/null 2>&1 &"#
+
+priv fn background(args: Vec<str>) needs { std.sys.Process } {
+    let c = std.sys.command("/bin/sh")
+    c.args = args.clone()
+    let _: Option<std.sys.Output> = try std.sys.Process.run(c)
+}
+
+/// The file stays on this Mac, still marked Keep, so the next finish offers it again.
+priv fn stay(mut s: State, m: Move) {
+    s.mover.stuck.push(m.item.name.clone())
+    for it in mut s.items { if it.path == m.item.path { it.leaving = false } }
+}
+
+priv fn left_home(mut s: State, m: Move) {
+    s.mover.moved += 1
+    s.mover.moved_bytes += m.item.size
+    for it in mut s.items { if it.path == m.item.path { it.leaving = false; it.gone = true } }
+    s.unsaved = true
+}
+
+/// One turn of the background moves: collect answers, then start the next files. Never waits.
+/// Returns true when something changed on screen.
+pub fn move_step(p: Places, mut s: State) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !s.mover.running() { return false }
+    let changed = false
+    let lanes = std.mem.take(mut s.mover.lanes)
+    let still: Vec<Lane> = []
+    for lane in lanes {
+        let said = std.sys.Fs.read_text(lane.status) ?? ""
+        if said.is_empty() { still.push(lane.clone()); continue }
+        changed = true
+        let _ = try std.sys.Fs.remove(lane.status)
+        if lane.trashing {
+            if std.sys.Fs.exists(lane.job.item.path) ?? true { stay(mut s, lane.job) } else { left_home(mut s, lane.job) }
+        } else if said.starts_with("ok") && unchanged(lane.job.item) {
+            // The copy is proven good, so the original can go to the Trash.
+            background(["-c", TRASH_SH.clone(), "sh", lane.job.item.path.clone(), p.trash.clone(), lane.status.clone()])
+            still.push(Lane { job: lane.job.clone(), status: lane.status.clone(), trashing: true })
+        } else {
+            stay(mut s, lane.job)
+            if said.starts_with("offline") && !s.mover.offline.contains(lane.job.dest) {
+                s.mover.offline.push(lane.job.dest.clone())
+                let waiting = std.mem.take(mut s.mover.waiting)
+                let rest: Vec<Move> = []
+                for m in waiting { if m.dest == lane.job.dest { stay(mut s, m) } else { rest.push(m.clone()) } }
+                s.mover.waiting = move rest
+            }
+        }
+    }
+    s.mover.lanes = move still
+    while s.mover.lanes.len() < LANES && !s.mover.waiting.is_empty() {
+        let job = s.mover.waiting[0].clone()
+        s.mover.waiting = s.mover.waiting.slice(1, s.mover.waiting.len())
+        changed = true
+        if !unchanged(job.item) { stay(mut s, job); continue }
+        if s.mover.run == 0 { s.mover.run = std.perf.now_ns() }
+        s.mover.seq += 1
+        let id = "${s.mover.run}-${s.mover.seq}"
+        let status = "${p.previews}/move-$id.status"
+        background(["-c", MOVE_SH.clone(), "sh", job.item.path.clone(), job.dest.clone(), job.item.name.clone(), status.clone(), "${p.previews}/move.lock", id])
+        s.mover.lanes.push(Lane { job, status })
+    }
+    changed
+}
+
+/// Drops the files that are gone. Item numbers change, so history and previews reset.
+pub fn finish(mut s: State) {
+    let keep: Vec<Item> = []
+    for it in s.items { if !it.gone { keep.push(it.clone()) } }
+    s.items = move keep
+    s.history = []
+    s.review = []
+    s.unsaved = true
+    s.rebuild_queue()
+    s.screen = .Done
+}
+
+/// How Space shows a file. Movies play in QuickTime Player, because Apple's `qlmanage -p` crashes on them (macOS 27.3).
+/// Files with no preview are shown in Finder, never opened.
+pub fn look_command(it: Item) -> Vec<str> {
+    let script = if is_movie(it.name) { r#"/usr/bin/open -a "QuickTime Player" "$1""# }
+        else if has_quick_look(it.name) { r#"/usr/bin/qlmanage -p "$1" </dev/null >/dev/null 2>&1 &"# }
+        else { r#"/usr/bin/open -R "$1""# }
+    ["-c", script.clone(), "sh", it.path.clone()]
+}
+
+pub fn look(it: Item) needs { std.sys.Process } {
+    let c = std.sys.command("/bin/sh")
+    c.args = look_command(it)
+    let _: Option<std.sys.Output> = try std.sys.Process.run(c)
+}
+
+pub fn open_trash(p: Places) needs { std.sys.Process } {
+    let c = std.sys.command("/usr/bin/open")
+    c.args = ["${p.home}/.Trash"]
+    let _: Option<std.sys.Output> = try std.sys.Process.run(c)
+}
+
+pub fn pick_folder(mut s: State, slot: u64) needs { ui.desktop.Host } {
+    let key = s.types[slot].key.clone()
+    let now = s.dest(key)
+    let got = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+        title: .Some("Choose a folder for ${type_name(key)}"), prompt: .Some("Use This Folder")
+        directory: if now.is_empty() { .None } else { .Some(now) }
+        can_choose_files: false, can_choose_directories: true
+    }) catch { _ => return }
+    if got is .Some(list) && !list.is_empty() {
+        let f = list[0].clone()
+        if f.len() > 1 && f.ends_with("/") { f = f[0..f.len() - 1].clone() }
+        s.set_dest(key, f)
+    }
+}
+
+/// The macOS Reduce Motion setting. The toolkit doesn't report it on the Mac, so this asks macOS.
+pub fn reduce_motion() -> bool needs { std.sys.Process } {
+    let c = std.sys.command("/usr/bin/defaults")
+    c.args = ["read", "com.apple.universalaccess", "reduceMotion"]
+    let got: Option<std.sys.Output> = try std.sys.Process.run(c)
+    match got { .Some(o) => o.stdout.starts_with("1"), .None => false }
+}

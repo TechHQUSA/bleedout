@@ -1,0 +1,303 @@
+/// Moving blood, shared by every app we write in Blood: drips that run from the top edge, and splatter you can throw.
+/// Everything is a function of time, so nothing is stored per drop. It stops when nobody is looking.
+/// Call `Gore.step` once per turn, draw `gore_back` behind the page and `gore_front` over it.
+namespace cull
+
+const DARK: u32 = 0x7a0912
+const WET: u32 = 0xff6b66
+/// Blood keeps running this long after the last thing you did, then dries.
+const RUN_NS: u64 = 12_000_000_000
+const SLOWING_NS: f32 = 3.0e9
+const THROW_S: f32 = 2.1
+const MAX_THROWS: u64 = 3
+
+@derive(Copy)
+pub struct Throw {
+    /// Set by the first `step` after the throw.
+    pub at_ns: u64 = 0
+    pub seed: u32 = 0
+    /// -1 throws left, 1 throws right.
+    pub dir: f32 = 1.0
+    /// A flick is a few drops. A full throw also hits the glass and runs down it.
+    pub full: bool = true
+}
+
+pub struct Gore {
+    pub now_ns: u64 = 0
+    pub touched_ns: u64 = 0
+    pub touch: bool = true
+    /// Seconds of dripping so far. It only advances while the blood runs, so it never jumps.
+    pub flow: f32 = 20.0
+    pub focused: bool = true
+    /// macOS Reduce Motion: drips stand still and nothing is thrown.
+    pub calm: bool = false
+    /// Switched off in Settings: nothing is drawn at all.
+    pub off: bool = false
+    pub throws: Vec<Throw> = []
+    pub count: u32 = 0
+}
+
+pub fn Gore.fling(mut g: Gore, dir: f32, full: bool) {
+    g.touch = true
+    if g.calm || g.off { return }
+    g.count += 1
+    if g.throws.len() >= MAX_THROWS { g.throws = g.throws.slice(1, g.throws.len()) }
+    g.throws.push(Throw { seed: g.count, dir, full })
+}
+
+pub fn Gore.running(g: Gore) -> bool { g.focused && !g.calm && !g.off && (g.touch || g.now_ns < g.touched_ns + RUN_NS) }
+pub fn Gore.moving(g: Gore) -> bool { !g.throws.is_empty() || g.running() }
+
+/// How often to draw: smooth while blood flies, slower for drips, never when it's still.
+pub fn Gore.every_ms(g: Gore) -> u64 { if !g.throws.is_empty() { 8 } else if g.running() { 33 } else { 0 } }
+
+pub fn Gore.step(mut g: Gore, now_ns: u64) {
+    let dt = if g.now_ns == 0 || now_ns < g.now_ns { 0.0 } else { std.num.min<f32>((now_ns - g.now_ns).to_f32() / 1.0e9, 0.1) }
+    g.now_ns = now_ns
+    if g.touch { g.touched_ns = now_ns; g.touch = false }
+    if g.running() {
+        let left = (g.touched_ns + RUN_NS - now_ns).to_f32()
+        g.flow += dt * std.num.min<f32>(1.0, left / SLOWING_NS)
+    }
+    for t in mut g.throws { if t.at_ns == 0 { t.at_ns = now_ns } }
+    g.throws.retain { t => (now_ns - t.at_ns).to_f32() / 1.0e9 < THROW_S }
+}
+
+/// A steady random number from 0 to 1.
+priv fn rnd(seed: u32, i: u64, salt: u32) -> f32 {
+    let x = seed.wrapping_mul(0x9e3779b1) ^ i.to_u32().wrapping_mul(0x85ebca6b) ^ salt.wrapping_mul(0xc2b2ae35)
+    x = (x ^ (x >> 15)).wrapping_mul(0x2c1b3c6d)
+    x = (x ^ (x >> 12)).wrapping_mul(0x297a2d39)
+    x = x ^ (x >> 15)
+    (x >> 8).to_f32() / 16777216.0
+}
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+priv fn ink(c: u32, w: f32) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { width: w, ink: ui.Color.from_rgb(c, 1.0), caps: ui.CAP_ROUND } }
+priv fn dot(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, color: u32) {
+    if r > 0.25 { c.line(pt(x, y), pt(x + 0.02, y), ink(color, r * 2.0)) }
+}
+priv fn ease(t: f32) -> f32 { let k = ui.clamp01(t); k * k * (3.0 - 2.0 * k) }
+
+/// A hanging drop: round at the bottom, drawn out to a thin neck, with a wet glint.
+priv fn drop_shape(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, stretch: f32) {
+    // Fills the gaps between the circles when the drop is stretched.
+    c.line(pt(x, y - r * 2.4 * stretch), pt(x, y), ink(RED, r * 0.62))
+    c.line(pt(x, y - r * 1.4 * stretch), pt(x, y), ink(RED, r * 1.15))
+    for k in 0..4u64 {
+        let up = 1.0 - k.to_f32() / 4.0
+        dot(mut c, x, y - r * 2.5 * up * stretch, r * (0.30 + 0.70 * (1.0 - up) * (1.0 + 0.35 * up)), RED)
+    }
+    dot(mut c, x, y, r, RED)
+    dot(mut c, x - r * 0.34, y - r * 0.12, r * 0.24, WET)
+}
+
+/// The curved skirt where a drip leaves the pool.
+priv fn flare(mut c: ui.canvas.Ctx, x: f32, half: f32, down: f32) {
+    if half < 0.6 || down < 0.6 { return }
+    c.quad_bezier(pt(x - half, 3.0), pt(x - half * 0.18, 3.4), pt(x - 0.3, 3.0 + down), ink(RED, 2.4))
+    c.quad_bezier(pt(x + half, 3.0), pt(x + half * 0.18, 3.4), pt(x + 0.3, 3.0 + down), ink(RED, 2.4))
+}
+
+const LONGEST: f32 = 25.0
+
+priv fn paint_drips(g: Gore, w: f32, h: f32, mut c: ui.canvas.Ctx) {
+    // The pool along the top edge, moving slightly.
+    let n: u64 = 14
+    let step = w / n.to_f32()
+    for i in 0..n {
+        let x = i.to_f32() * step
+        let deep = 1.6 + 1.3 * std.f32.sin(g.flow * 0.5 + i.to_f32() * 1.7)
+        c.quad_bezier(pt(x, 1.0), pt(x + step * 0.5, 1.0 + deep), pt(x + step, 1.0), ink(RED, 5.0))
+    }
+    let lanes = std.num.min<u64>(20, ((w - BUTTONS_W - 20.0) / 40.0).to_u64())
+    let lane = (w - BUTTONS_W - 20.0) / lanes.to_f32()
+    for i in 0..lanes {
+        let period = 5.5 + 6.5 * rnd(7, i, 1)
+        let turns = g.flow / period + rnd(7, i, 2)
+        let round = turns.to_u64()
+        let p = turns - round.to_f32()
+        // A new place, size and length every time round.
+        let k = i + round * 31
+        let x = BUTTONS_W + 8.0 + lane * (i.to_f32() + 0.15 + 0.7 * rnd(11, k, 3))
+        let r = 2.0 + 2.1 * rnd(11, k, 4)
+        let far = 9.0 + (LONGEST - 9.0) * rnd(11, k, 5)
+        let swell = ease(p / 0.3)
+        let run = ease((p - 0.25) / 0.5)
+        let y = 2.0 + 3.0 * swell + (far - 5.0) * run
+        if p < 0.82 {
+            // Where it leaves the pool, wide at the top.
+            flare(mut c, x, 8.0 * swell, 5.0 * swell)
+            c.line(pt(x, 2.0), pt(x, y - r), ink(RED, r * (1.3 - 0.75 * run)))
+            drop_shape(mut c, x, y, r * (0.45 + 0.55 * swell), 0.5 + 0.5 * run)
+        } else {
+            // It lets go: the drop falls away and the thread pulls back up.
+            let q = (p - 0.82) / 0.18
+            let back = 1.0 - ease(q * 2.2)
+            flare(mut c, x, 8.0 * back, 5.0 * back)
+            if back > 0.05 { c.line(pt(x, 2.0), pt(x, 2.0 + (y - r) * back), ink(RED, r * 0.55 * back)) }
+            let t = q * 0.18 * period
+            let fall = y + 620.0 * t * t
+            if fall < h + 30.0 { drop_shape(mut c, x, fall, r, 1.0 + std.num.min<f32>(1.3, t * 2.2)) }
+        }
+    }
+}
+
+/// Drops in the air: fast at first, slowed by the air, then pulled down. Quick ones stretch.
+priv fn paint_spray(t: Throw, age: f32, w: f32, h: f32, mut c: ui.canvas.Ctx) {
+    let n: u64 = if t.full { 84 } else { 26 }
+    let ox = w * 0.5 + t.dir * std.num.min<f32>(w * 0.5 - 110.0, 330.0) * 0.55
+    for i in 0..n {
+        let life = 0.45 + 0.65 * rnd(t.seed, i, 1)
+        let a = age - 0.05 * rnd(t.seed, i, 9)
+        if a <= 0.0 || a > life { continue }
+        let spread = rnd(t.seed, i, 2) + rnd(t.seed, i, 3) - 1.0
+        let angle = spread * 1.05 - 0.16
+        let quick = rnd(t.seed, i, 4)
+        let speed = (if t.full { 700.0 } else { 520.0 }) + 2300.0 * quick * quick
+        let (sn, cs) = std.f32.sin_cos(angle)
+        let vx = t.dir * cs * speed
+        let vy = sn * speed
+        let oy = h * 0.46 + (rnd(t.seed, i, 5) - 0.5) * h * 0.42
+        let size = rnd(t.seed, i, 6)
+        let r = (0.8 + 6.0 * size * size * size) * (1.0 - 0.55 * quick) * (1.0 - ease((a / life - 0.7) / 0.3))
+        let drag: f32 = 3.4
+        let b = std.num.max<f32>(0.0, a - 0.020)
+        let ea = (1.0 - std.f32.exp(0.0 - drag * a)) / drag
+        let eb = (1.0 - std.f32.exp(0.0 - drag * b)) / drag
+        let x1 = ox + vx * ea
+        let y1 = oy + vy * ea + 850.0 * a * a
+        let x0 = ox + vx * eb
+        let y0 = oy + vy * eb + 850.0 * b * b
+        if r <= 0.25 { continue }
+        let color = if i % 4 == 0 { DARK } else { RED }
+        // A teardrop: a round head and a tail that thins out behind it.
+        c.line(pt(x1 + (x0 - x1) * 1.5, y1 + (y0 - y1) * 1.5), pt(x1, y1), ink(color, r * 0.45))
+        c.line(pt(x1 + (x0 - x1) * 0.6, y1 + (y0 - y1) * 0.6), pt(x1, y1), ink(color, r * 1.0))
+        if r > 2.6 {
+            c.line(pt(x1 + (x0 - x1) * 1.0, y1 + (y0 - y1) * 1.0), pt(x1, y1), ink(color, r * 0.7))
+            c.line(pt(x1 + (x0 - x1) * 0.3, y1 + (y0 - y1) * 0.3), pt(x1, y1), ink(color, r * 1.5))
+        }
+        if r > 1.6 { dot(mut c, x1, y1, r * 0.95, color) }
+    }
+}
+
+const SPLATS: u64 = 7
+
+/// An uneven pool: overlapping round lobes, pulled out along the direction of the throw.
+priv fn pool(mut c: ui.canvas.Ctx, t: Throw, i: u64, x: f32, y: f32, r: f32, color: u32) {
+    dot(mut c, x, y, r * 0.72, color)
+    for j in 0..9u64 {
+        let q = i * 32 + j
+        let (sn, cs) = std.f32.sin_cos(6.2832 * rnd(t.seed, q, 41))
+        let out = r * (0.30 + 0.42 * rnd(t.seed, q, 42))
+        let pull = if cs * t.dir > 0.0 { 1.45f32 } else { 0.85f32 }
+        dot(mut c, x + cs * out * pull, y + sn * out * 0.82, r * (0.24 + 0.30 * rnd(t.seed, q, 43)), color)
+    }
+}
+
+/// One drop that hit the glass in front of you. It bursts, hangs, then runs down and thins out.
+priv fn paint_splat(t: Throw, i: u64, age: f32, w: f32, h: f32, mut c: ui.canvas.Ctx) {
+    let a = age - 0.05 - 0.16 * rnd(t.seed, i, 21)
+    if a <= 0.0 { return }
+    // On the side you threw to, and above the file name.
+    let reach = 0.28 + 0.72 * (i.to_f32() + rnd(t.seed, i, 22)) / SPLATS.to_f32()
+    let x = w * 0.5 + t.dir * reach * (w * 0.5 - 36.0)
+    let y = TITLE_STRIP + 76.0 + std.num.max<f32>(60.0, h - 400.0) * rnd(t.seed, i, 23)
+    let one = rnd(t.seed, i, 24)
+    let big = 6.0 + 24.0 * one * one
+    // Bursts past full size and settles.
+    let pop = ui.clamp01(a / 0.06)
+    let over = 1.0 + 0.2 * std.f32.sin(ui.clamp01(a / 0.18) * 3.14159)
+    let dry = 1.0 - ease((a - 0.75 - 0.35 * rnd(t.seed, i, 25)) / 0.75)
+    let r = big * pop * over * dry
+    if r < 0.4 { return }
+    let hang = std.num.max<f32>(0.0, a - 0.22)
+    let slide = 130.0 * hang * hang * (0.5 + rnd(t.seed, i, 26))
+    let cy = y + slide * 0.3
+    // Threads thrown outwards in uneven bunches, curved and thinning to nothing.
+    let threads = 7 + (rnd(t.seed, i, 27) * 6.0).to_u64()
+    for j in 0..threads {
+        let q = i * 32 + j
+        let turn = rnd(t.seed, q, 28) - 0.5
+        let forward = rnd(t.seed, q, 29) < 0.72
+        let ang = turn * if forward { 2.3f32 } else { 6.28f32 }
+        let (sn, cs) = std.f32.sin_cos(ang)
+        let long = rnd(t.seed, q, 30)
+        let len = r * (1.0 + (if forward { 2.4f32 } else { 0.7f32 }) * long * long)
+        let dx = cs * t.dir
+        let sag = r * 0.35 * (rnd(t.seed, q, 31) - 0.35)
+        let thick = r * (0.10 + 0.16 * rnd(t.seed, q, 32))
+        // Many short pieces, each a little thinner, so the taper looks smooth.
+        for k in 0..7u64 {
+            let p0 = 0.22 + 0.78 * k.to_f32() / 7.0
+            let p1 = 0.22 + 0.78 * (k.to_f32() + 1.0) / 7.0
+            let thin = 1.0 - p0
+            c.line(
+                pt(x + dx * len * p0, cy + sn * len * p0 + sag * p0 * p0)
+                pt(x + dx * len * p1, cy + sn * len * p1 + sag * p1 * p1)
+                ink(RED, thick * (0.32 + 2.1 * thin * thin))
+            )
+        }
+        // Some threads break into beads.
+        if long > 0.45 {
+            dot(mut c, x + dx * len * 1.14, cy + sn * len * 1.14 + sag, thick * 0.75, RED)
+            dot(mut c, x + dx * len * 1.38, cy + sn * len * 1.38 + sag * 1.2, thick * 0.42, RED)
+        }
+    }
+    // Fine mist around the hit.
+    for j in 0..16u64 {
+        let q = i * 32 + j
+        let (sn, cs) = std.f32.sin_cos(6.2832 * rnd(t.seed, q, 33))
+        let out = r * (1.3 + 2.6 * rnd(t.seed, q, 34) * rnd(t.seed, q, 35))
+        let side = if cs * t.dir > 0.0 { 1.5f32 } else { 0.7f32 }
+        dot(mut c, x + cs * out * side, cy + sn * out * 0.9, std.num.max<f32>(0.5 * dry, r * 0.07 * rnd(t.seed, q, 36)), RED)
+    }
+    if big > 11.0 && slide > 2.0 {
+        let k = r / big
+        for j in 0..2u64 {
+            let q = i * 32 + j
+            let rx = x + r * 0.8 * (rnd(t.seed, q, 37) - 0.5)
+            let down = slide * (if j == 0 { 1.0f32 } else { 0.45f32 })
+            let head = big * (if j == 0 { 0.20f32 } else { 0.14f32 }) * (0.4 + 0.6 * k)
+            c.line(pt(rx, cy), pt(rx, y + down), ink(RED, head * 1.1 * k))
+            drop_shape(mut c, rx, y + down + big * 0.45, head, 1.1)
+        }
+    }
+    // A darker edge below and a lit face above make it look thick.
+    pool(mut c, t, i, x + r * 0.05, cy + r * 0.10, r, 0x7f0a14)
+    pool(mut c, t, i, x, cy, r, RED)
+    if r > 5.0 {
+        c.quad_bezier(pt(x - r * 0.46, cy - r * 0.10), pt(x - r * 0.40, cy - r * 0.40), pt(x - r * 0.10, cy - r * 0.48), ink(WET, r * 0.07))
+        dot(mut c, x + r * 0.10, cy - r * 0.44, r * 0.04, WET)
+    }
+}
+
+/// Behind the page: the pool along the top edge and its drips.
+pub fn gore_back<Msg>(g: Gore, mut v: ui.View<Msg>) {
+    if g.off { return }
+    let w = v.width()
+    let h = v.height()
+    v.canvas("drips", ui.Size { w, h }) { mut c, _ => paint_drips(g, w, h, mut c) }
+    v.decorative()
+}
+
+/// Over the page: whatever was thrown. It never takes clicks.
+pub fn gore_front<Msg>(g: Gore, mut v: ui.View<Msg>) {
+    let w = v.width()
+    let h = v.height()
+    for t in g.throws {
+        if t.at_ns == 0 { continue }
+        let age = (g.now_ns - t.at_ns).to_f32() / 1.0e9
+        if t.full {
+            for i in 0..SPLATS {
+                v.canvas("glass${t.seed}-$i", ui.Size { w, h }) { mut c, _ => paint_splat(t, i, age, w, h, mut c) }
+                v.decorative()
+            }
+        }
+        if age < 1.2 {
+            v.canvas("spray${t.seed}", ui.Size { w, h }) { mut c, _ => paint_spray(t, age, w, h, mut c) }
+            v.decorative()
+        }
+    }
+}
