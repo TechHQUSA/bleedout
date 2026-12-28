@@ -182,7 +182,7 @@ const SCAN_SH: str = r#"( if /usr/bin/perl -e 'alarm 150; exec @ARGV' "$1" --sca
 /// Reads added folders in the background, because a network folder can take seconds. Returns true when one arrived.
 /// Nothing arrives while you review or finish: a file must not join a list you have already checked.
 pub fn spot_step(p: Places, mut s: State) -> bool needs { std.sys.Fs, std.sys.Process } {
-    if !s.reading() || s.screen == .Review || s.screen == .Finishing || s.screen == .Undoing || s.screen == .Copies { return false }
+    if !s.reading() || s.screen == .Review || s.screen == .Finishing || s.screen == .Undoing || s.screen == .Copies || s.screen == .Alike { return false }
     let changed = false
     for i in 0..s.spots.len() {
         if s.spots[i].reach != .Reading { continue }
@@ -258,7 +258,23 @@ pub fn start_copy_scan(p: Places, mut s: State) -> bool needs { std.sys.Fs, std.
     let list = s.suspects()
     s.copies_answer = next_answer(p, mut s, "copies")
     if list.is_empty() || !(try std.sys.write_text("${s.copies_answer}.list", list)).is_ok() { return false }
-    let _ = background(["-c", r#"( if /usr/bin/perl -e 'alarm 900; exec @ARGV' "$1" --copies "$2.list" "$2.part"; then mv "$2.part" "$2"; else : > "$2.none"; fi ) </dev/null >/dev/null 2>&1 &"#, "sh", p.exe.clone(), s.copies_answer.clone()])
+    let _ = background(["-c", r#"( if /usr/bin/perl -e 'alarm 900; exec @ARGV' "$1" --copies "$2.list" "$2.part" "$3"; then mv "$2.part" "$2"; else : > "$2.none"; fi ) </dev/null >/dev/null 2>&1 &"#, "sh", p.exe.clone(), s.copies_answer.clone(), "${parent_of(p.previews)}/fingerprints.tsv"])
+    true
+}
+
+/// Starts looking for photos that look alike, in the background too.
+pub fn start_alike(p: Places, mut s: State) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let list = s.photos()
+    s.alike_answer = next_answer(p, mut s, "alike")
+    if list.lines().len() < 2 || !(try std.sys.write_text("${s.alike_answer}.list", list)).is_ok() { return false }
+    let _ = background(["-c", r#"( if /usr/bin/perl -e 'alarm 600; exec @ARGV' "$1" --similar "$2.list" "$2.part" "$3"; then mv "$2.part" "$2"; else : > "$2.none"; fi ) </dev/null >/dev/null 2>&1 &"#, "sh", p.exe.clone(), s.alike_answer.clone(), "${parent_of(p.previews)}/photos.tsv"])
+    true
+}
+
+pub fn take_alike(mut s: State) -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists("${s.alike_answer}.none") ?? false { return true }
+    if !(std.sys.Fs.exists(s.alike_answer) ?? false) { return false }
+    s.read_alike(std.sys.Fs.read_text(s.alike_answer) ?? "")
     true
 }
 
@@ -276,49 +292,108 @@ priv fn head_of(bytes: [u8]) -> u64 {
     h.finish()
 }
 
-/// Groups files whose contents match, comparing every byte. Different sizes are never compared,
-/// and a comparison stops at the first difference.
-pub fn group_copies(paths: Vec<str>) -> str needs { std.sys.Fs } {
-    let same_as: Vec<u64> = []
-    let sizes: Vec<u64> = []
-    let twins: Vec<bool> = []
-    let heads: Vec<u64> = []
-    for i in 0..paths.len() {
-        same_as.push(i)
-        sizes.push(0)
-        twins.push(false)
-        heads.push(0)
-        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(paths[i])) catch { std.sys.IoError { .. } => continue }
-        sizes[i] = map.view_of().len()
-        // The start of each file is read once. Only files that begin alike are opened again and compared in full.
-        heads[i] = head_of(map.view_of())
-        for j in 0..i {
-            if sizes[j] != sizes[i] || heads[j] != heads[i] || same_as[j] != j || sizes[i] == 0 { continue }
-            let other = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(paths[j])) catch { std.sys.IoError { .. } => continue }
-            let equal = std.bytes.eq(map.view_of(), other.view_of())
-            let _ = try other.close()
-            if equal { same_as[i] = j; twins[i] = true; twins[j] = true; break }
-        }
-        let _ = try map.close()
+/// What one file holds: `head` for its first bytes, `print` for all of it. `print` is only worked out when another
+/// file has the same size and head.
+priv struct Known { head: str, print: str }
+
+/// Groups files whose contents match. `list` has a line for each file: size, date, inode and path.
+/// Fingerprints are remembered in `memory`, so a file is read once and not again until it changes.
+/// A fingerprint is a full BLAKE3 hash: two different files can't share one in practice.
+pub fn find_twins(list: str, memory: str) -> str needs { std.sys.Fs } {
+    let known: Map<str, Known> = Map.new()
+    for line in (std.sys.Fs.read_text(memory) ?? "").lines() {
+        let a = line.find("\t") catch { NotFound {} => continue }
+        let rest = line[a + 1..line.len()].clone()
+        let b = rest.find("\t") catch { NotFound {} => continue }
+        known.insert(rest[b + 1..rest.len()].clone(), Known { head: line[0..a].clone(), print: rest[0..b].clone() })
     }
+    let files = list.lines()
+    let same: Map<str, Vec<u64>> = Map.new()
+    let saved = std.perf.now_ns()
+    let fresh = false
+    let order: Vec<str> = []
+    for i in 0..files.len() {
+        if files[i].is_empty() { continue }
+        if known.lookup(files[i]) is .None {
+            let h = head_print(files[i])
+            if h.is_empty() { continue }
+            known.insert(files[i].clone(), Known { head: h, print: "" })
+            fresh = true
+        }
+        let size_end = files[i].find("\t") catch { NotFound {} => continue }
+        let k = "${files[i][0..size_end]} ${(known.lookup(files[i]) ?? Known { head: "", print: "" }).head}"
+        if same.lookup(k) is .Some(old) { let more = old.clone(); more.push(i); same.insert(k, more) } else { same.insert(k.clone(), [i]); order.push(k) }
+    }
+    let prints: Vec<str> = []
+    for _ in files { prints.push("") }
+    for k in order {
+        let group = same.lookup(k) ?? []
+        if group.len() < 2 { continue }
+        for i in group {
+            let have = known.lookup(files[i]) ?? Known { head: "", print: "" }
+            if have.print.is_empty() {
+                have = Known { head: have.head.clone(), print: full_print(files[i]) }
+                if have.print.is_empty() { continue }
+                known.insert(files[i].clone(), have.clone())
+                fresh = true
+                // Saved along the way, so a long search that is cut short goes on where it stopped.
+                if std.perf.now_ns() - saved > 5_000_000_000 { remember(memory, known, files); saved = std.perf.now_ns() }
+            }
+            prints[i] = have.print.clone()
+        }
+    }
+    if fresh { remember(memory, known, files) }
+    let times: Map<str, u64> = Map.new()
+    for x in prints { if !x.is_empty() { let n = times.lookup(x) ?? 0; times.insert(x.clone(), n + 1) } }
+    let number: Map<str, u64> = Map.new()
     let out: str = ""
-    let number: Vec<u64> = Vec.filled<u64>(paths.len(), 0)
-    let next: u64 = 1
-    for i in 0..paths.len() {
-        if !twins[i] { continue }
-        let first = same_as[i]
-        if number[first] == 0 { number[first] = next; next += 1 }
-        out.push("${number[first]}\t${paths[i]}\n")
+    for i in 0..files.len() {
+        if prints[i].is_empty() || (times.lookup(prints[i]) ?? 0) < 2 { continue }
+        if number.lookup(prints[i]) is .None { number.insert(prints[i].clone(), number.len() + 1) }
+        out.push("${number.lookup(prints[i]) ?? 0}\t${saved_path(files[i])}\n")
     }
     out
 }
 
-/// `Bleedout --copies LIST OUT`. Returns `.None` when these arguments are not for the scanner.
+/// Fingerprints of files that aren't in this search stay, such as those on a drive that is away.
+/// Older versions of a file that is in it go.
+priv fn remember(memory: str, known: Map<str, Known>, files: Vec<str>) needs { std.sys.Fs } {
+    let now: Set<str> = Set.new()
+    let paths: Set<str> = Set.new()
+    for f in files { let _ = now.insert(f.clone()); let _ = paths.insert(saved_path(f)) }
+    let out: str = ""
+    let n: u64 = 0
+    for (k, v) in known.entries() {
+        if n >= 60_000 || (!now.contains(k) && paths.contains(saved_path(k))) { continue }
+        out.push("${v.head}\t${v.print}\t$k\n")
+        n += 1
+    }
+    let _ = try std.sys.write_text(memory, out)
+}
+
+/// The start of the file in a list line, or "" when it can't be read or changed size meanwhile.
+priv fn head_print(line: str) -> str needs { std.sys.Fs } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(saved_path(line))) catch { std.sys.IoError { .. } => return "" }
+    let h = if line.starts_with("${map.view_of().len()}\t") { "${head_of(map.view_of())}" } else { "" }
+    let _ = try map.close()
+    h
+}
+
+priv fn full_print(line: str) -> str needs { std.sys.Fs } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(saved_path(line))) catch { std.sys.IoError { .. } => return "" }
+    let h = std.hash.Blake3.new()
+    h.update(map.view_of())
+    let whole = line.starts_with("${map.view_of().len()}\t")
+    let _ = try map.close()
+    if whole { std.enc.hex_32(h.finish()) } else { "" }
+}
+
+/// `Bleedout --copies LIST OUT MEMORY`. Returns `.None` when these arguments are not for the search.
 pub fn copies_cli() -> Option<u8> needs { std.sys.Env, std.sys.Fs } {
     let a = std.os.args()
-    if a.len() != 3 || a[0] != "--copies" { return .None }
+    if a.len() != 4 || a[0] != "--copies" { return .None }
     let list = std.sys.Fs.read_text(a[1]) ?? ""
-    if (try std.sys.write_text(a[2], group_copies(list.lines()))).is_ok() { .Some(0) } else { .Some(1) }
+    if (try std.sys.write_text(a[2], find_twins(list, a[3]))).is_ok() { .Some(0) } else { .Some(1) }
 }
 
 /// True only if the file on disk is still exactly the one that was swiped.
@@ -633,10 +708,42 @@ pub fn finish(mut s: State) {
     s.items = move keep
     s.history = []
     s.review = []
+    s.copies = []
+    s.alike = []
+    s.packs = []
     s.unsaved = true
     s.rebuild_queue()
     s.screen = .Done
 }
+
+/// Clears away folders that the last finish emptied. Only a folder with nothing in it, or nothing but Finder's own
+/// `.DS_Store`, goes. The folders you added always stay.
+pub fn tidy_folders(p: Places, mut s: State) needs { std.sys.Process } {
+    s.tidy = false
+    let seen: Set<str> = Set.new()
+    let dirs: Vec<str> = []
+    for g in s.log {
+        let root = s.home_of(g.from)
+        if root.is_empty() { continue }
+        let d = parent_of(g.from)
+        while d.len() > root.len() && d.starts_with(root) && seen.insert(d.clone()) { dirs.push(d.clone()); d = parent_of(d) }
+    }
+    if dirs.is_empty() { return }
+    // Deepest first, so a folder of empty folders goes too.
+    dirs.sort_by { a, b => b.len().cmp(a.len()) }
+    let at: u64 = 0
+    while at < dirs.len() {
+        let args: Vec<str> = ["-c", TIDY_SH.clone(), "sh", p.trash.clone()]
+        for d in dirs.slice(at, std.num.min<u64>(at + 200, dirs.len())) { args.push(d.clone()) }
+        let _ = background(args)
+        at += 200
+    }
+}
+
+const TIDY_SH: str = r#"t="$1"; shift; ( for d in "$@"; do
+  l=$(ls -A "$d" 2>/dev/null) || continue
+  case "$l" in "") rmdir "$d";; .DS_Store) "$t" "$d";; esac
+done ) </dev/null >/dev/null 2>&1 &"#
 
 /// How Space shows a file. Movies play in QuickTime Player, because Apple's `qlmanage -p` crashes on them (macOS 27.3).
 /// Files with no preview are shown in Finder, never opened.
@@ -650,6 +757,12 @@ pub fn look_command(it: Item) -> Vec<str> {
 pub fn look(it: Item) needs { std.sys.Process } {
     let c = std.sys.command("/bin/sh")
     c.args = look_command(it)
+    let _: Option<std.sys.Output> = try std.sys.Process.run(c)
+}
+
+pub fn open_folder(path: str) needs { std.sys.Process } {
+    let c = std.sys.command("/usr/bin/open")
+    c.args = [path.clone()]
     let _: Option<std.sys.Output> = try std.sys.Process.run(c)
 }
 

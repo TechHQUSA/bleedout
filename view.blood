@@ -44,26 +44,110 @@ priv fn stamp(mut v: ui.View<Msg>, key: str, word: str, color: u32, strength: f3
     }
 }
 
+/// Up to six pictures from inside a folder, or the folder's icon when nothing in it has a picture.
+priv fn pack_face(s: State, card: u64, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let faces = s.faces_of(card)
+    if faces.is_empty() {
+        v.icon("icon", s.packs[card - PACK].path, ui.Size { w: 128.0, h: 128.0 }, ui.IconSpec { kind: .File, tint: .Native { alpha: 1.0 } })
+        return
+    }
+    let cols: u64 = if faces.len() > 4 { 3 } else if faces.len() > 1 { 2 } else { 1 }
+    let rows = (faces.len() + cols - 1) / cols
+    let cw = (w - 12.0 * (cols - 1).to_f32()) / cols.to_f32()
+    let ch = (h - 12.0 * (rows - 1).to_f32()) / rows.to_f32()
+    v.col("grid", ui.Box { w: .Hug, h: .Hug, gap: 12.0 }) { mut v =>
+        for r in 0..rows {
+            v.row_ix(r, ui.Box { w: .Hug, h: .Hug, gap: 12.0 }) { mut v =>
+                for i in (r * cols)..std.num.min<u64>((r + 1) * cols, faces.len()) {
+                    v.col("cell$i", ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: ch }, align: .Center, justify: .Center }) { mut v =>
+                        face_of(s, s.thumbs, faces[i], cw, ch, std.num.min<f32>(64.0, ch), mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How many files in this card have a folder to move to when kept, and the folder's name if there is only one.
+priv fn moves_note(s: State, card: u64) -> str {
+    let n: u64 = 0
+    let to: str = ""
+    let many = false
+    for i in s.files_of(card) {
+        let d = s.dest(type_key(s.items[i]))
+        if d.is_empty() || s.items[i].path.starts_with("$d/") { continue }
+        n += 1
+        if to.is_empty() { to = d } else if to != d { many = true }
+    }
+    if n == 0 { "" } else { "Keep moves ${files(n)} to ${if many { "their folders" } else { shorten(folder_name(to), 24) }}" }
+}
+
+/// Everything you can do to the top card by hand: drag it, or swipe it with two fingers.
+priv fn hands(mut v: ui.View<Msg>) {
+    v.on_drag { ev => match ev.kind {
+        .Start => .None
+        .Move => if -ev.dy > std.f32.abs(ev.dx) { .Some(Msg.Raise { dy: -ev.dy }) } else { .Some(Msg.Drag { dx: ev.dx }) }
+        .End => if -ev.dy > std.f32.abs(ev.dx) { .Some(Msg.DropUp { dy: -ev.dy }) } else { .Some(Msg.Drop { dx: ev.dx }) }
+        .Cancel => .Some(Msg.DragCancel)
+    } }
+    v.on_input { move e => match e.kind {
+        .Wheel { dx, dy, .. } => if std.f32.abs(dy) > std.f32.abs(dx) { .Send(Msg.WheelUp { dy, t: e.time_ns }) }
+            else if dx != 0.0 { .Send(Msg.Wheel { dx, t: e.time_ns }) } else { .Pass }
+        _ => .Pass
+    } }
+}
+
+/// The words that fade in while you drag.
+priv fn stamps(s: State, keep: str, cut: str, mut v: ui.View<Msg>) {
+    if s.lift > 0.0 {
+        v.row("stamps", ui.Box { pad: ui.Insets.all(18.0), justify: .Center }) { mut v => stamp(mut v, "later", "Later", LINE, ui.clamp01(s.lift / DECIDE_AT)) }
+    } else if s.drag != 0.0 {
+        let k = ui.clamp01(std.f32.abs(s.drag) / DECIDE_AT)
+        v.row("stamps", ui.Box { pad: ui.Insets.all(18.0), justify: if s.drag < 0.0 { .End } else { .Start } }) { mut v =>
+            if s.drag < 0.0 { stamp(mut v, "cut", cut, RED, k) } else { stamp(mut v, "keep", keep, BONE, k) }
+        }
+    }
+}
+
 priv fn card(s: State, ix: u64, live: bool, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let shell = v.style(ui.Style {
+        bg: .Some(rgb(CARD)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 14.0, clip_children: true
+        shadow_blur: 24.0, shadow_dy: 10.0, shadow_alpha: 0.35
+    })
+    let matte = v.style(ui.Style { bg: .Some(rgb(MATTE)) })
+    if ix < PACK { file_card(s, ix, live, w, h, shell, matte, mut v); return }
+    let n = s.files_of(ix).len()
+    let path = s.packs[ix - PACK].path.clone()
+    let note = moves_note(s, ix)
+    v.col("slot$ix", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: shell }) { mut v =>
+            v.stack("face", ui.Box { h: .Fill, style: matte }) { mut v =>
+                v.col("mid", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    pack_face(s, ix, w - 48.0, h - if note.is_empty() { 124.0 } else { 146.0 }, mut v)
+                }
+                if live { stamps(s, "Keep all $n", "Cut all $n", mut v) }
+            }
+            v.col("facts", ui.Box { gap: 4.0, pad: ui.Insets.xy(18.0, 14.0) }) { mut v =>
+                v.text("name", "${shorten(folder_name(path), (w / 13.0).to_u64())}, a folder with $n files", v.style(type_style(15.0, ui.FACE_SEMIBOLD, TEXT)))
+                v.text("meta", "${human(s.size_of(ix))}   In ${shorten(folder_name(parent_of(path)), 24)}   ${s.mix_of(ix)}", v.style(type_style(13.0, ui.FACE_REGULAR, SOFT)))
+                if !note.is_empty() { v.text("copy", note, v.style(type_style(13.0, ui.FACE_MEDIUM, BONE))) }
+            }
+        }
+        if live { hands(mut v) }
+    }
+}
+
+priv fn file_card(s: State, ix: u64, live: bool, w: f32, h: f32, shell: ui.StyleId, matte: ui.StyleId, mut v: ui.View<Msg>) {
     let it = s.items[ix]
     let slot = ui.Box { h: .Fill, align: .Center, justify: .Center }
     let dest = s.dest(type_key(it))
     v.col("slot$ix", slot) { mut v =>
-        let shell = v.style(ui.Style {
-            bg: .Some(rgb(CARD)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 14.0, clip_children: true
-            shadow_blur: 24.0, shadow_dy: 10.0, shadow_alpha: 0.35
-        })
         v.col("card", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: shell }) { mut v =>
-            v.stack("face", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(MATTE)) }) }) { mut v =>
+            v.stack("face", ui.Box { h: .Fill, style: matte }) { mut v =>
                 v.col("mid", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
                     face_of(s, s.pics, ix, w - 32.0, h - if s.items[ix].twin == 0 { 108.0 } else { 130.0 }, 128.0, mut v)
                 }
-                if live && s.drag != 0.0 {
-                    let k = ui.clamp01(std.f32.abs(s.drag) / DECIDE_AT)
-                    v.row("stamps", ui.Box { pad: ui.Insets.all(18.0), justify: if s.drag < 0.0 { .End } else { .Start } }) { mut v =>
-                        if s.drag < 0.0 { stamp(mut v, "cut", "Cut", RED, k) } else { stamp(mut v, "keep", if dest.is_empty() { "Keep" } else { "Move to ${shorten(folder_name(dest), 24)}" }, BONE, k) }
-                    }
-                }
+                if live { stamps(s, if dest.is_empty() { "Keep" } else { "Move to ${shorten(folder_name(dest), 24)}" }, "Cut", mut v) }
             }
             v.col("facts", ui.Box { gap: 4.0, pad: ui.Insets.xy(18.0, 14.0) }) { mut v =>
                 v.text("name", shorten(it.name, (w / 9.0).to_u64()), v.style(type_style(15.0, ui.FACE_SEMIBOLD, TEXT)))
@@ -74,16 +158,7 @@ priv fn card(s: State, ix: u64, live: bool, w: f32, h: f32, mut v: ui.View<Msg>)
             }
         }
         if live {
-            v.on_drag { ev => match ev.kind {
-                .Start => .None
-                .Move => .Some(Msg.Drag { dx: ev.dx })
-                .End => .Some(Msg.Drop { dx: ev.dx })
-                .Cancel => .Some(Msg.DragCancel)
-            } }
-            v.on_input { move e => match e.kind {
-                .Wheel { dx, .. } => if dx != 0.0 { .Send(Msg.Wheel { dx, t: e.time_ns }) } else { .Pass }
-                _ => .Pass
-            } }
+            hands(mut v)
         }
     }
 }
@@ -123,7 +198,9 @@ priv fn draw_swipe(s: State, mut v: ui.View<Msg>) {
             v.text("left", "${s.left()} left, ${human(s.left_bytes())}", v.style(type_style(14.0, ui.FACE_MEDIUM, TEXT)))
             let groups = s.find_copies()
             let extra = s.unmarked(groups)
-            if extra == 0 && !groups.is_empty() { v.button_styled("copies", "✓ Duplicates", v.style(button_style(WOUND, LINE_HI)), .Copies) }
+            let alike = if extra == 0 { s.alike_left(s.find_alike()) } else { 0 }
+            if alike > 0 { v.button_styled("alike", if alike == 1 { "1 similar set" } else { "$alike similar sets" }, v.style(button_style(LINE, LINE_HI)), .Alike) }
+            else if extra == 0 && !groups.is_empty() { v.button_styled("copies", "✓ Duplicates", v.style(button_style(WOUND, LINE_HI)), .Copies) }
             if extra > 0 { v.button_styled("copies", if extra == 1 { "1 duplicate" } else { "$extra duplicates" }, v.style(button_style(LINE, LINE_HI)), .Copies) }
         }
         v.row("filters", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
@@ -149,6 +226,9 @@ priv fn draw_swipe(s: State, mut v: ui.View<Msg>) {
                 else if pending > 0 {
                     message(mut v, "That's the whole pile", "Check ${files(pending)}, then finish.")
                     v.button_styled("go", "Review ${files(pending)}", v.style(button_style(BONE, BONE_HI)), .Review)
+                } else if s.put_off_count() > 0 {
+                    message(mut v, "Only the ones you put off are left", "They come back the next time you open Bleedout, or right now.")
+                    v.button_styled("later", "Show ${files(s.put_off_count())}", v.style(button_style(BONE, BONE_HI)), .ShowLater)
                 } else if s.reading() {
                     message(mut v, "Reading your folders", "Network folders can take a few seconds.")
                 } else {
@@ -168,17 +248,22 @@ priv fn draw_swipe(s: State, mut v: ui.View<Msg>) {
         }
         v.row("keys", ui.Box { w: .Hug, align: .Center, gap: 12.0 }) { mut v =>
             v.button_styled("cut", "←  Cut", v.style(button_style(RED, RED_HI)), .Cut)
+            v.button_styled("later", "↑  Later", v.style(button_style(LINE, LINE_HI)), .Later)
             v.button_styled("undo", "Undo", v.style(button_style(LINE, LINE_HI)), .Undo)
-            v.button_styled("look", "Quick Look", v.style(button_style(LINE, LINE_HI)), .Look)
+            if (s.current() ?? 0) >= PACK { v.button_styled("look", "Go inside", v.style(button_style(LINE, LINE_HI)), .Split) }
+            else { v.button_styled("look", "Quick Look", v.style(button_style(LINE, LINE_HI)), .Look) }
             v.button_styled("keep", "Keep  →", v.style(button_style(BONE, BONE_HI)), .Keep)
         }
-        v.row("balance", ui.Box {}) { mut v => }
+        v.row("order", ui.Box { align: .Center, justify: .End }) { mut v =>
+            v.button_styled("sort", match s.order { .Biggest => "Biggest first", .Oldest => "Oldest first", .Newest => "Newest first" }, v.style(button_style(LINE, LINE_HI)), .Sort)
+        }
     }
     v.key(.Left, ui.Mods {}, .Cut)
     v.key(.Right, ui.Mods {}, .Keep)
-    v.key(.Up, ui.Mods {}, .Undo)
+    v.key(.Up, ui.Mods {}, .Later)
+    v.key(.Down, ui.Mods {}, .Undo)
     v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, .Undo)
-    v.key(.Space, ui.Mods {}, .Look)
+    v.key(.Space, ui.Mods {}, if (s.current() ?? 0) >= PACK { .Split } else { .Look })
 }
 
 const TILE: f32 = 168.0
@@ -290,6 +375,7 @@ priv fn draw_copies(s: State, mut v: ui.View<Msg>) {
         }
         v.row("acts", ui.Box { w: .Hug, gap: 10.0 }) { mut v =>
             v.button_styled("back", "Back", v.style(button_style(LINE, LINE_HI)), .Back)
+            if n < all && s.alike_left(s.find_alike()) > 0 { v.button_styled("alike", "Similar photos", v.style(button_style(LINE, LINE_HI)), .Alike) }
             if n < all { v.button_styled("review", "Review ${files(s.count(.Cut) + s.moves())}", v.style(if n == 0 { button_style(RED, RED_HI) } else { button_style(LINE, LINE_HI) }), .Review) }
             if n > 0 { v.button_styled("cut", if n == 1 { "Cut the last copy" } else { "Cut all $n" }, v.style(button_style(RED, RED_HI)), .CutCopies) }
         }
@@ -310,6 +396,66 @@ priv fn draw_copies(s: State, mut v: ui.View<Msg>) {
                 }
                 v.row("size", ui.Box { w: .Fixed { pt: 72.0 }, justify: .End }) { mut v =>
                     v.text("bytes", human(s.items[keep].size), v.style(type_style(13.0, ui.FACE_REGULAR, SOFT)))
+                }
+            }
+        }
+    }
+    v.key(.Escape, ui.Mods {}, .Back)
+}
+
+const SHOT: f32 = 176.0
+
+/// One photo in a set. Click it to cut it or to take that back.
+priv fn shot(s: State, ix: u64, best: bool, mut v: ui.View<Msg>) {
+    let it = s.items[ix]
+    let cut = it.verdict == .Cut
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(if cut { WOUND } else { MATTE })), hover_bg: .Some(rgb(LINE)), radius: 10.0, border_w: 2.0
+        border: .Some(rgb(if cut { RED } else if best { BONE } else { LINE })), pad: ui.Insets.all(10.0)
+    })
+    v.col("p$ix", ui.Box { w: .Fixed { pt: SHOT }, h: .Fixed { pt: 206.0 }, gap: 4.0, style: st }) { mut v =>
+        v.on_click(.MarkAlike { ix })
+        v.col("face", ui.Box { h: .Fixed { pt: 124.0 }, align: .Center, justify: .Center }) { mut v =>
+            face_of(s, s.thumbs, ix, SHOT - 20.0, 124.0, 64.0, mut v)
+        }
+        v.text("name", shorten(it.name, 22), v.style(type_style(12.0, ui.FACE_MEDIUM, TEXT)))
+        v.text("size", "${human(it.size)}, ${(it.pixels + 500_000) / 1_000_000} MP", v.style(type_style(12.0, ui.FACE_REGULAR, SOFT)))
+        v.text("state", if cut { "✓ Cut" } else if best { "Looks sharpest" } else { "Stays" }, v.style(type_style(12.0, ui.FACE_SEMIBOLD, if cut { RED_TEXT } else if best { BONE } else { SOFT })))
+    }
+}
+
+priv fn draw_alike(s: State, mut v: ui.View<Msg>) {
+    let left = s.alike_left(s.alike)
+    let cuts = s.count(.Cut) + s.moves()
+    v.row("top", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 22.0, top: 4.0, right: 22.0, bottom: 14.0 } }) { mut v =>
+        v.col("words", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+            v.text("h", if left == 0 { "All sets done" } else if left == 1 { "1 set of similar photos" } else { "$left sets of similar photos" }, v.style(type_style(18.0, ui.FACE_SEMIBOLD, TEXT)))
+            v.text("p", "These look alike but are not identical. Click a photo to cut it or to take that back.", v.style(type_style(13.0, ui.FACE_REGULAR, SOFT)))
+        }
+        v.row("acts", ui.Box { w: .Hug, gap: 10.0 }) { mut v =>
+            v.button_styled("back", "Back", v.style(button_style(LINE, LINE_HI)), .Back)
+            if cuts > 0 { v.button_styled("review", "Review ${files(cuts)}", v.style(if left == 0 { button_style(RED, RED_HI) } else { button_style(LINE, LINE_HI) }), .Review) }
+        }
+    }
+    let cols = std.num.max<u64>(1, ((v.width() - 44.0 - 24.0 - 150.0 + 12.0) / (SHOT + 12.0)).to_u64())
+    v.scroll("sets", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(22.0, 8.0) }) { mut v =>
+        for g in 0..s.alike.len() {
+            let all = s.alike[g].all.view_of()
+            let stays = s.alike_stays(s.alike[g])
+            let st = v.style(ui.Style { bg: .Some(rgb(CARD)), border_w: 1.0, border: .Some(rgb(if stays < 2 { RED } else { LINE })), radius: 12.0, pad: ui.Insets.all(12.0) })
+            v.row_ix(g, ui.Box { align: .Center, gap: 12.0, style: st }) { mut v =>
+                v.col("shots", ui.Box { gap: 12.0 }) { mut v =>
+                    let at: u64 = 0
+                    while at < all.len() {
+                        v.row_ix(at / cols, ui.Box { gap: 12.0 }) { mut v =>
+                            for i in at..std.num.min<u64>(at + cols, all.len()) { shot(s, all[i], i == 0, mut v) }
+                        }
+                        at += cols
+                    }
+                }
+                v.col("act", ui.Box { w: .Fixed { pt: 138.0 }, align: .End }) { mut v =>
+                    if stays > 1 { v.button_styled("cut", "Keep the best", v.style(button_style(RED, RED_HI)), .CutOthers { group: g }) }
+                    if stays < all.len() { v.button_styled("undo", "Keep all", v.style(small_button(LINE, LINE_HI)), .KeepGroup { group: g }) }
                 }
             }
         }
@@ -520,6 +666,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 .Review => draw_review(s, mut v)
                 .Folders => draw_folders(s, mut v)
                 .Copies => draw_copies(s, mut v)
+                .Alike => draw_alike(s, mut v)
                 .Finishing | .Done | .Undoing => draw_done(s, mut v)
             }
         }

@@ -1,0 +1,156 @@
+/// The pile: folder cards, putting off, sorting, and remembered fingerprints.
+namespace bleedout
+
+/// Downloads with a loose file, a folder of three files with one more folder inside, and a folder with one file.
+priv fn nested() -> State {
+    let s = State {}
+    s.downloads = "/dl"
+    s.spots = [Spot { path: "/dl", deep: true, reach: .Ready }]
+    let rows: Vec<(str, u64, i64)> = [("/dl/loose.zip", 50, 5), ("/dl/robot/arm.stl", 30, 9), ("/dl/robot/leg.stl", 20, 1), ("/dl/robot/pics/a.jpg", 10, 2), ("/dl/robot/pics/b.jpg", 9, 2), ("/dl/one/only.pdf", 55, 7)]
+    for r in rows { s.items.push(Item { path: r.0.clone(), name: folder_name(r.0), size: r.1, mtime: r.2, inode: r.1, source: .Downloads, added: r.0 != "/dl/loose.zip" }) }
+    s.rebuild_queue()
+    s
+}
+
+test "a folder is one card, and one swipe decides everything in it" {
+    let s = nested()
+    // robot (69), then the lonely file in its folder (55), then the loose one (50).
+    assert s.left() == 3 && s.queue[0] >= PACK && s.queue[1] == 5 && s.queue[2] == 0
+    assert s.size_of(s.queue[0]) == 69 && s.files_of(s.queue[0]).len() == 4 && s.left_bytes() == 174
+    assert s.mix_of(s.queue[0]) == "2 .stl, 2 .jpg"
+    assert s.faces_of(s.queue[0]) == [1, 2, 3, 4] && s.faces_of(0).is_empty()
+    let _ = s.decide(.Cut)
+    assert s.count(.Cut) == 4 && s.cut_bytes() == 69 && s.current() == .Some(5)
+    let _ = s.undo()
+    assert s.count(.Cut) == 0 && s.left() == 3 && (s.current() ?? 0) >= PACK
+}
+
+test "going inside shows the files next, and folders inside become cards" {
+    let s = nested()
+    s.split()
+    assert s.queue.len() == 5
+    assert s.queue[0] == 1 && s.queue[1] == 2 && s.queue[3] == 5 && s.queue[4] == 0
+    let packs: u64 = 0
+    for c in s.queue { if c >= PACK { packs += 1; assert s.packs[c - PACK].path == "/dl/robot/pics" } }
+    assert packs == 1
+    // The files from inside come before everything else.
+    for k in 0..3u64 { assert s.items[s.files_of(s.queue[k])[0]].path.starts_with("/dl/robot/") }
+    s.split()
+    assert s.queue.len() == 5
+}
+
+test "undo still works when new files arrived in a folder you decided" {
+    let s = nested()
+    let _ = s.decide(.Cut)
+    s.items.push(Item { path: "/dl/robot/new1.txt", name: "new1.txt", size: 5, mtime: 1, inode: 90, source: .Downloads, added: true })
+    s.items.push(Item { path: "/dl/robot/new2.txt", name: "new2.txt", size: 6, mtime: 1, inode: 91, source: .Downloads, added: true })
+    s.merge_queue()
+    let _ = s.undo()
+    assert s.count(.Cut) == 0 && s.items[6].verdict == .Undecided
+    let _ = s.decide(.Keep)
+    assert s.count(.Keep) == 4 && s.items[6].verdict == .Undecided
+}
+
+test "a folder card never speaks for files you already decided or that are gone" {
+    let s = nested()
+    s.items[1].verdict = .Keep
+    s.items[2].gone = true
+    s.rebuild_queue()
+    for c in s.queue { if c >= PACK { assert s.files_of(c) == [3, 4] } }
+}
+
+test "later puts a card off, undo brings it back, and nothing is saved about it" {
+    let s = nested()
+    let c = ui.Cmds.new<Msg>()
+    on(mut s, .Later, mut c)
+    assert s.left() == 2 && s.put_off_count() == 4 && s.count(.Undecided) == 6
+    s.rebuild_queue()
+    assert s.left() == 2 && encode(s).is_empty()
+    on(mut s, .Undo, mut c)
+    assert s.put_off_count() == 0 && s.left() == 3
+    for _ in 0..3u64 { on(mut s, .Later, mut c) }
+    assert s.left() == 0
+    on(mut s, .ShowLater, mut c)
+    assert s.left() == 3
+}
+
+test "swiping up needs a real swipe, and a sideways swipe never turns into one" {
+    let s = sample()
+    let c = ui.Cmds.new<Msg>()
+    on(mut s, .Raise { dy: 60.0 }, mut c)
+    on(mut s, .DropUp { dy: 60.0 }, mut c)
+    assert s.left() == 3 && s.lift == 0.0
+    let t: u64 = 1_000_000_000
+    on(mut s, .Wheel { dx: 20.0, t }, mut c)
+    for _ in 0..20u64 { t += 16_000_000; on(mut s, .WheelUp { dy: 30.0, t }, mut c) }
+    assert s.left() == 3 && s.drag == -20.0
+    on(mut s, .WheelRest { seq: s.wheel_seq }, mut c)
+    t += 400_000_000
+    for _ in 0..40u64 { t += 16_000_000; on(mut s, .WheelUp { dy: 30.0, t }, mut c) }
+    assert s.left() == 2 && s.put_off_count() == 1
+}
+
+test "sorting by age, and it is remembered" {
+    let s = nested()
+    let c = ui.Cmds.new<Msg>()
+    on(mut s, .Sort, mut c)
+    // A folder is as old as its newest file.
+    assert s.order == .Oldest && s.queue[0] == 0 && s.queue[1] == 5 && s.queue[2] >= PACK
+    let again = State {}
+    read_settings(mut again, encode_settings(s))
+    assert again.order == .Oldest
+    on(mut s, .Sort, mut c)
+    assert s.order == .Newest && s.queue[0] >= PACK
+    on(mut s, .Sort, mut c)
+    assert s.order == .Biggest
+}
+
+test "fingerprints are remembered, and a changed file is read again" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
+        let home = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let mem = "$home/prints.tsv"
+        for x in [("a", "same!"), ("b", "same!"), ("c", "other")] { std.sys.write_text("$home/${x.0}", x.1)? }
+        let list = "5\t1\t1\t$home/a\n5\t1\t2\t$home/b\n5\t1\t3\t$home/c\n"
+        let want = "1\t$home/a\n1\t$home/b\n"
+        assert find_twins(list, mem) == want
+        assert std.sys.Fs.read_text(mem)?.lines().len() == 3
+        // Nothing is read the second time: the files are gone, and the answer is the same.
+        for n in ["a", "b", "c"] { std.sys.Fs.remove("$home/$n")? }
+        assert find_twins(list, mem) == want
+        // A file with a new date is a new file. It can't be read, so it has no twin.
+        assert find_twins("5\t1\t1\t$home/a\n5\t9\t2\t$home/b\n", mem) == ""
+        // A file on a drive that is away keeps its line, and matches a new file later.
+        std.sys.write_text("$home/d", "same!")?
+        let _ = find_twins("5\t1\t4\t$home/d\n", mem)
+        assert find_twins("5\t1\t1\t$home/a\n5\t1\t4\t$home/d\n", mem) == "1\t$home/a\n1\t$home/d\n"
+    }
+}
+
+test "folders that a finish emptied are cleared away, and only those" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
+        let raw = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = std.sys.Fs.resolve(raw)?
+        let p = home_with(home, ["Downloads", "cache", "Bin", "Work/a/b", "Work/full", "Work/finder", "Work/untouched"])?
+        p.trash = talking_trash(home)?
+        for f in ["a/b/1.txt", "full/2.txt", "finder/3.txt", "4.txt"] { std.sys.write_text("$home/Work/$f", "text of $f")? }
+        std.sys.write_text("$home/Work/full/.hidden", "yours")?
+        std.sys.write_text("$home/Work/finder/.DS_Store", "finder")?
+        let s = load(p)
+        add_folder(p, mut s, "$home/Work")
+        s.set_deep(0, true)
+        read_all(p, mut s)
+        for it in mut s.items { it.verdict = .Cut }
+        finish_all(p, mut s)
+        assert s.tidy && s.log.len() == 4
+        tidy_folders(p, mut s)
+        for _ in 0..200u64 { if !std.sys.Fs.exists("$home/Work/finder")? && !std.sys.Fs.exists("$home/Work/a")? { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+        assert !std.sys.Fs.exists("$home/Work/a")? && !std.sys.Fs.exists("$home/Work/finder")?
+        assert std.sys.Fs.read_text("$home/Work/full/.hidden")? == "yours" && std.sys.Fs.exists("$home/Work/untouched")? && !s.tidy
+        // Undo makes the folders again.
+        assert put_back(p.trash, s.log).back == 4 && std.sys.Fs.read_text("$home/Work/a/b/1.txt")? == "text of a/b/1.txt"
+    }
+}

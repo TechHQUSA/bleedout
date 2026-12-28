@@ -3,7 +3,7 @@ namespace bleedout
 
 /// A stand-in for `trash -v`: it renames files that clash and says where each one went, like macOS does.
 /// It refuses everything under Share, like macOS does on a network folder.
-priv fn talking_trash(home: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+pub fn talking_trash(home: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let body = r#"#!/bin/sh
 [ "$1" = -v ] && shift
 for f in "$@"; do

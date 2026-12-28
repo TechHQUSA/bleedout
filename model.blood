@@ -10,8 +10,12 @@ pub enum Source { Downloads, Screenshots, Folder }
 @derive(Copy, Eq)
 pub enum Filter { All, Screenshots, Downloads, Folders }
 
+/// Which card comes first.
 @derive(Copy, Eq)
-pub enum Screen { Swipe, Review, Folders, Copies, Finishing, Done, Undoing }
+pub enum Order { Biggest, Oldest, Newest }
+
+@derive(Copy, Eq)
+pub enum Screen { Swipe, Review, Folders, Copies, Alike, Finishing, Done, Undoing }
 
 pub struct Item {
     pub path: str
@@ -21,6 +25,8 @@ pub struct Item {
     pub inode: u64
     pub source: Source
     pub verdict: Verdict = .Undecided
+    /// Put off until the next time Bleedout opens.
+    pub later: bool = false
     /// Found in a folder you added, not in the ones Bleedout always reads.
     pub added: bool = false
     /// Already in the Trash or moved to its folder, or its folder was taken off the list.
@@ -29,10 +35,23 @@ pub struct Item {
     pub leaving: bool = false
     /// Files with the same number have identical contents. 0 means no other copy.
     pub twin: u64 = 0
+    /// Photos with the same number look almost the same. 0 means none does.
+    pub alike: u64 = 0
+    pub pixels: u64 = 0
+    pub crisp: u64 = 0
 }
+
+/// Cards for whole folders have numbers from here up, so they fit in the same pile as files.
+pub const PACK: u64 = 1_099_511_627_776
+
+/// A folder that shows as one card. It stands for the files listed in it, never for anything Bleedout skipped inside.
+pub struct Pack { pub path: str, pub items: Vec<u64>, pub bytes: u64 = 0, pub newest: i64 = 0 }
 
 /// Identical files that are still around. `keep` stays, the rest can be cut together.
 pub struct CopyGroup { pub keep: u64, pub extra: Vec<u64> }
+
+/// Photos that look almost the same, best one first.
+pub struct AlikeGroup { pub all: Vec<u64> }
 
 /// Where kept files of one type go. `key` is an extension, `screenshot`, or `other`.
 @derive(Eq)
@@ -114,8 +133,16 @@ pub struct State {
     pub pos: u64 = 0
     pub history: Vec<u64> = []
     pub filter: Filter = .All
+    pub order: Order = .Biggest
+    pub packs: Vec<Pack> = []
+    /// Folders you chose to go through file by file.
+    pub opened: Vec<str> = []
+    /// Folders to clear away after the finish, if nothing is left in them.
+    pub tidy: bool = false
     pub screen: Screen = .Swipe
     pub drag: f32 = 0.0
+    /// How far the card is pushed up.
+    pub lift: f32 = 0.0
     pub flying: Option<u64> = .None
     pub fly_seq: u64 = 0
     pub wheel_last_ns: u64 = 0
@@ -131,6 +158,9 @@ pub struct State {
     pub review: Vec<u64> = []
     pub copies: Vec<CopyGroup> = []
     pub looking_for_copies: bool = false
+    pub alike: Vec<AlikeGroup> = []
+    pub looking_alike: bool = false
+    pub alike_answer: str = ""
     pub gore: Gore = Gore {}
     pub to_trash: Vec<u64> = []
     pub mover: Mover = Mover {}
@@ -171,8 +201,15 @@ pub enum Msg {
     Undo
     Drag { dx: f32 }
     Drop { dx: f32 }
+    Raise { dy: f32 }
+    DropUp { dy: f32 }
     DragCancel
     Wheel { dx: f32, t: u64 }
+    WheelUp { dy: f32, t: u64 }
+    Later
+    ShowLater
+    Split
+    Sort
     WheelRest { seq: u64 }
     Landed { seq: u64 }
     Look
@@ -187,6 +224,10 @@ pub enum Msg {
     KeepThis { group: u64, ix: u64 }
     MarkCopy { group: u64, ix: u64 }
     CutCopies
+    Alike
+    MarkAlike { ix: u64 }
+    CutOthers { group: u64 }
+    KeepGroup { group: u64 }
     Pick { slot: u64 }
     Unpick { slot: u64 }
     AddSpot
@@ -225,6 +266,13 @@ pub fn ext_of(name: str) -> str {
     let e = std.text.lower(std.path.extension(name) ?? "")
     if e.starts_with(".") { e[1..e.len()].clone() } else { e }
 }
+
+/// Types that come from a camera. PNG is left out on purpose: drawings and labels often look the same and say
+/// something different.
+pub fn is_camera(name: str) -> bool { let e = ext_of(name); !e.is_empty() && "|jpg|jpeg|heic|heif|webp|".contains("|$e|") }
+
+/// Photos and drawings, which look good on a folder card.
+pub fn is_photo(name: str) -> bool { let e = ext_of(name); !e.is_empty() && "|png|jpg|jpeg|heic|heif|webp|tif|tiff|bmp|".contains("|$e|") }
 
 /// Bleedout draws these itself.
 pub fn is_model(name: str) -> bool { let e = ext_of(name); e == "stl" || e == "3mf" }
@@ -396,6 +444,89 @@ pub fn State.copy_note(s: State, ix: u64) -> str {
     if cut { "You cut the other copy, so this is the last one" } else { "" }
 }
 
+/// Camera photos worth comparing by look. Screenshots stay out: two of the same window look alike and say different things.
+pub fn State.photos(s: State) -> str {
+    let out: str = ""
+    for it in s.items {
+        if it.gone || it.leaving || it.size < 20_000 || it.source == .Screenshots || !is_camera(it.name) || it.path.contains("\n") { continue }
+        out.push("${it.size}\t${it.mtime}\t${it.inode}\t${it.path}\n")
+    }
+    out
+}
+
+/// Reads the answer about photos: group, width, height, crispness and path.
+pub fn State.read_alike(mut s: State, text: str) {
+    let seen: Map<str, (u64, u64, u64)> = Map.new()
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 5 { continue }
+        let head = f[0].len() + f[1].len() + f[2].len() + f[3].len() + 4
+        seen.insert(line[head..line.len()].clone(), (std.num.parse_u64(f[0]) ?? 0, (std.num.parse_u64(f[1]) ?? 0) * (std.num.parse_u64(f[2]) ?? 0), std.num.parse_u64(f[3]) ?? 0))
+    }
+    for it in mut s.items {
+        let x = seen.lookup(it.path) ?? (0, 0, 0)
+        it.alike = x.0
+        it.pixels = x.1
+        it.crisp = x.2
+    }
+}
+
+/// The better photo has clearly more pixels, or else crisper edges, or else a bigger file.
+priv fn better_photo(a: Item, b: Item) -> bool {
+    if a.pixels * 10 > b.pixels * 11 { return true }
+    if b.pixels * 10 > a.pixels * 11 { return false }
+    if a.crisp != b.crisp { return a.crisp > b.crisp }
+    if a.size != b.size { return a.size > b.size }
+    a.path < b.path
+}
+
+/// Sets of photos that look alike, biggest sets first. Identical copies count once: the duplicates screen has those.
+/// Sets where you cut every photo are done and don't show.
+pub fn State.find_alike(s: State) -> Vec<AlikeGroup> {
+    let at: Map<u64, u64> = Map.new()
+    let twins: Set<u64> = Set.new()
+    let all: Vec<AlikeGroup> = []
+    // Files you haven't cut come first, so they stand for their identical copies.
+    for turn in 0..2u64 {
+        for i in 0..s.items.len() {
+            let it = s.items[i]
+            if it.alike == 0 || it.gone || it.leaving || (it.verdict == .Cut) != (turn == 1) { continue }
+            if it.twin != 0 && !twins.insert(it.twin) { continue }
+            if at.lookup(it.alike) is .Some(g) {
+                let k = all[g].all.len()
+                all[g].all.push(i)
+                while k > 0 && better_photo(s.items[all[g].all[k]], s.items[all[g].all[k - 1]]) {
+                    let x = all[g].all[k]
+                    all[g].all[k] = all[g].all[k - 1]
+                    all[g].all[k - 1] = x
+                    k -= 1
+                }
+            } else { at.insert(it.alike, all.len()); all.push(AlikeGroup { all: [i] }) }
+        }
+    }
+    let out: Vec<AlikeGroup> = []
+    for g in all {
+        let left: u64 = 0
+        for i in g.all { if s.items[i].verdict != .Cut { left += 1 } }
+        if g.all.len() > 1 && left > 0 { out.push(g.clone()) }
+    }
+    out.sort_by { a, b => b.all.len().cmp(a.all.len()) }
+    out
+}
+
+/// Sets where more than one photo is still there.
+pub fn State.alike_left(s: State, gs: Vec<AlikeGroup>) -> u64 {
+    let n: u64 = 0
+    for g in gs { if s.alike_stays(g) > 1 { n += 1 } }
+    n
+}
+
+pub fn State.alike_stays(s: State, g: AlikeGroup) -> u64 {
+    let n: u64 = 0
+    for i in g.all { if s.items[i].verdict != .Cut { n += 1 } }
+    n
+}
+
 /// Reads the scanner's answer: a group number, a tab, then a path.
 pub fn State.read_twins(mut s: State, text: str) {
     let seen: Map<str, u64> = Map.new()
@@ -406,13 +537,13 @@ pub fn State.read_twins(mut s: State, text: str) {
     for it in mut s.items { it.twin = seen.lookup(it.path) ?? 0 }
 }
 
-/// Paths worth comparing: only files of exactly the same size can be copies.
+/// Files worth comparing, as size, date, inode and path: only files of exactly the same size can be copies.
 pub fn State.suspects(s: State) -> str {
     let sizes: Map<u64, u64> = Map.new()
     for it in s.items { if it.gone { continue }; let n = sizes.lookup(it.size) ?? 0; sizes.insert(it.size, n + 1) }
     let out: str = ""
     for it in s.items {
-        if !it.gone && it.size > 0 && (sizes.lookup(it.size) ?? 0) > 1 && !it.path.contains("\n") { out.push("${it.path}\n") }
+        if !it.gone && it.size > 0 && (sizes.lookup(it.size) ?? 0) > 1 && !it.path.contains("\n") { out.push("${it.size}\t${it.mtime}\t${it.inode}\t${it.path}\n") }
     }
     out
 }
@@ -496,19 +627,102 @@ priv fn wanted(f: Filter, s: Source) -> bool {
     }
 }
 
-/// Biggest files first: the first swipes free the most space.
+/// The folder whose card this file belongs to, or "" when it shows on its own. Loose files always do.
+priv fn State.pack_path(s: State, it: Item) -> str {
+    if !it.added || s.spots.is_empty() { return "" }
+    let base: str = ""
+    for sp in s.spots { if sp.deep && sp.path.len() > base.len() && sp.covers(it.path) { base = sp.path.clone() } }
+    if base.is_empty() { return "" }
+    let dir = parent_of(it.path)
+    while dir != base {
+        let from = if base == "/" { 1 } else { base.len() + 1 }
+        let rest = dir[from..dir.len()].clone()
+        let end = rest.find("/") catch { NotFound {} => rest.len() }
+        let next = dir[0..from + end].clone()
+        if !s.opened.contains(next) { return next }
+        base = next
+    }
+    ""
+}
+
+/// Every undecided file that fits the filter, with whole folders as one card, in the chosen order.
 pub fn State.rebuild_queue(mut s: State) {
     let q: Vec<u64> = []
+    let at: Map<str, u64> = Map.new()
+    let found: Vec<Pack> = []
     for i in 0..s.items.len() {
-        if s.items[i].verdict == .Undecided && !s.items[i].gone && wanted(s.filter, s.items[i].source) { q.push(i) }
+        if s.items[i].verdict != .Undecided || s.items[i].gone || s.items[i].later || !wanted(s.filter, s.items[i].source) { continue }
+        let dir = s.pack_path(s.items[i])
+        if dir.is_empty() { q.push(i); continue }
+        if at.lookup(dir) is .Some(k) { found[k].items.push(i) } else { at.insert(dir.clone(), found.len()); found.push(Pack { path: dir, items: [i] }) }
     }
-    let sizes: Vec<u64> = []
-    for it in s.items { sizes.push(it.size) }
-    q.sort_by { a, b => if sizes[a] == sizes[b] { a.cmp(b) } else { sizes[b].cmp(sizes[a]) } }
+    // A folder card keeps its number, unless you already decided it: then Undo still needs the old one.
+    let known: Map<str, u64> = Map.new()
+    for k in 0..s.packs.len() { if !s.history.contains(PACK + k) { known.insert(s.packs[k].path.clone(), k) } }
+    for f in found {
+        if f.items.len() == 1 { q.push(f.items[0]); continue }
+        let p = f.clone()
+        for i in p.items {
+            p.bytes += s.items[i].size
+            if s.items[i].mtime > p.newest { p.newest = s.items[i].mtime }
+        }
+        if known.lookup(p.path) is .Some(k) { s.packs[k] = move p; q.push(PACK + k) } else { q.push(PACK + s.packs.len()); s.packs.push(move p) }
+    }
+    let keys: Map<u64, i64> = Map.new()
+    for c in q { keys.insert(c, if s.order == .Biggest { s.size_of(c).to_i64() } else { s.time_of(c) }) }
+    let oldest = s.order == .Oldest
+    q.sort_by { a, b => {
+        let x = keys.lookup(a) ?? 0
+        let y = keys.lookup(b) ?? 0
+        if x == y { a.cmp(b) } else if oldest { x.cmp(y) } else { y.cmp(x) }
+    } }
     s.queue = move q
     s.pos = 0
     s.drag = 0.0
+    s.lift = 0.0
     s.flying = .None
+}
+
+pub fn State.size_of(s: State, card: u64) -> u64 { if card >= PACK { s.packs[card - PACK].bytes } else { s.items[card].size } }
+pub fn State.time_of(s: State, card: u64) -> i64 { if card >= PACK { s.packs[card - PACK].newest } else { s.items[card].mtime } }
+
+/// The files a card stands for.
+pub fn State.files_of(s: State, card: u64) -> Vec<u64> { if card >= PACK { s.packs[card - PACK].items.clone() } else { [card] } }
+
+/// Files of a folder card to show on it: pictures and models first, then the biggest.
+pub fn State.faces_of(s: State, card: u64) -> Vec<u64> {
+    if card < PACK { return [] }
+    let out: Vec<u64> = []
+    let rank: Map<u64, u64> = Map.new()
+    for i in s.packs[card - PACK].items {
+        if !has_preview(s.items[i].name) { continue }
+        out.push(i)
+        rank.insert(i, if is_model(s.items[i].name) || is_photo(s.items[i].name) { 0 } else { 1 })
+    }
+    let size: Map<u64, u64> = Map.new()
+    for i in out { size.insert(i, s.items[i].size) }
+    out.sort_by { a, b => {
+        let x = rank.lookup(a) ?? 2
+        let y = rank.lookup(b) ?? 2
+        if x != y { x.cmp(y) } else { (size.lookup(b) ?? 0).cmp(size.lookup(a) ?? 0) }
+    } }
+    if out.len() > 6 { out.slice(0, 6) } else { out }
+}
+
+/// What is in a folder card, most common type first: "8 .stl, 3 .jpg and 2 more types".
+pub fn State.mix_of(s: State, card: u64) -> str {
+    let rows: Vec<TypeRow> = []
+    for i in s.files_of(card) {
+        let k = type_key(s.items[i])
+        let hit = false
+        for r in mut rows { if r.key == k { r.count += 1; hit = true; break } }
+        if !hit { rows.push(TypeRow { key: k, count: 1, bytes: 0 }) }
+    }
+    rows.sort_by { a, b => b.count.cmp(a.count) }
+    let out: str = ""
+    for i in 0..std.num.min<u64>(4, rows.len()) { if i > 0 { out.push(", ") }; out.push("${rows[i].count} ${std.text.lower(type_name(rows[i].key))}") }
+    if rows.len() > 4 { out.push(" and ${rows.len() - 4} more ${if rows.len() == 5 { "type" } else { "types" }}") }
+    out
 }
 
 /// Sorts in files that just arrived, without changing the card you are looking at.
@@ -516,6 +730,7 @@ pub fn State.merge_queue(mut s: State) {
     let top = s.current()
     let flying = s.flying
     let drag = s.drag
+    let lift = s.lift
     s.rebuild_queue()
     s.flying = flying
     let .Some(ix) = top else { return }
@@ -524,6 +739,7 @@ pub fn State.merge_queue(mut s: State) {
     for i in s.queue { if i != ix { q.push(i) } }
     s.queue = move q
     s.drag = drag
+    s.lift = lift
 }
 
 pub fn State.current(s: State) -> Option<u64> {
@@ -538,7 +754,7 @@ pub fn State.left(s: State) -> u64 { s.queue.len() - s.pos }
 
 pub fn State.left_bytes(s: State) -> u64 {
     let n: u64 = 0
-    for i in s.pos..s.queue.len() { n += s.items[s.queue[i]].size }
+    for i in s.pos..s.queue.len() { n += s.size_of(s.queue[i]) }
     n
 }
 
@@ -554,35 +770,71 @@ pub fn State.cut_bytes(s: State) -> u64 {
     n
 }
 
-/// Decides the current card and moves on. Returns the item, or `.None` when the pile is empty.
+/// Decides the current card and moves on. A folder card decides every file it stands for.
+/// Returns the card, or `.None` when the pile is empty.
 pub fn State.decide(mut s: State, v: Verdict) -> Option<u64> {
-    let .Some(ix) = s.current() else { return .None }
-    s.items[ix].verdict = v
-    s.history.push(ix)
+    let .Some(card) = s.current() else { return .None }
+    for i in s.files_of(card) { s.items[i].verdict = v }
+    s.step_past(card)
+    .Some(card)
+}
+
+/// Puts the current card off until the next time Bleedout opens.
+pub fn State.put_off(mut s: State) -> Option<u64> {
+    let .Some(card) = s.current() else { return .None }
+    for i in s.files_of(card) { s.items[i].later = true }
+    s.step_past(card)
+    .Some(card)
+}
+
+priv fn State.step_past(mut s: State, card: u64) {
+    s.history.push(card)
     s.pos += 1
     s.drag = 0.0
-    s.flying = .Some(ix)
+    s.lift = 0.0
+    s.flying = .Some(card)
     s.fly_seq += 1
     s.unsaved = true
-    .Some(ix)
+}
+
+pub fn State.put_off_count(s: State) -> u64 {
+    let n: u64 = 0
+    for it in s.items { if it.later && !it.gone && it.verdict == .Undecided { n += 1 } }
+    n
+}
+
+/// Shows a folder's files one by one, right away. Folders inside it become cards of their own.
+pub fn State.split(mut s: State) {
+    let .Some(card) = s.current() else { return }
+    if card < PACK { return }
+    let inside: Set<u64> = Set.new()
+    for i in s.files_of(card) { let _ = inside.insert(i) }
+    s.opened.push(s.packs[card - PACK].path.clone())
+    s.rebuild_queue()
+    let first: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for c in s.queue { if inside.contains(s.files_of(c)[0]) { first.push(c) } else { rest.push(c) } }
+    for c in rest { first.push(c) }
+    s.queue = move first
 }
 
 /// Puts the last decided card back on top, even if the filter changed since.
 pub fn State.undo(mut s: State) -> Option<u64> {
-    let .Some(ix) = (try s.history.pop()).ok() else { return .None }
-    s.items[ix].verdict = .Undecided
+    let .Some(card) = (try s.history.pop()).ok() else { return .None }
+    for i in s.files_of(card) { s.items[i].verdict = .Undecided; s.items[i].later = false }
     s.flying = .None
     s.drag = 0.0
+    s.lift = 0.0
     s.unsaved = true
-    if s.pos > 0 && s.queue[s.pos - 1] == ix {
+    if s.pos > 0 && s.queue[s.pos - 1] == card {
         s.pos -= 1
     } else {
-        let q: Vec<u64> = [ix]
-        for i in s.pos..s.queue.len() { if s.queue[i] != ix { q.push(s.queue[i]) } }
+        let q: Vec<u64> = [card]
+        for i in s.pos..s.queue.len() { if s.queue[i] != card { q.push(s.queue[i]) } }
         s.queue = move q
         s.pos = 0
     }
-    .Some(ix)
+    .Some(card)
 }
 
 pub fn card_id(ix: u64) -> ui.Id {
@@ -596,9 +848,16 @@ priv fn fling(mut s: State, v: Verdict, mut cmds: ui.Cmds<Msg>) {
     cmds.after(std.time.millis(320), .Landed { seq: s.fly_seq })
 }
 
+priv fn put_off_card(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let .Some(card) = s.put_off() else { return }
+    cmds.animate(card_id(card), .Y, -1300.0, motion.SETTLE)
+    cmds.after(std.time.millis(320), .Landed { seq: s.fly_seq })
+}
+
 priv fn settle_back(mut s: State, mut cmds: ui.Cmds<Msg>) {
     s.drag = 0.0
-    if s.current() is .Some(ix) { cmds.animate(card_id(ix), .X, 0.0, motion.SNAP) }
+    s.lift = 0.0
+    if s.current() is .Some(ix) { cmds.animate(card_id(ix), .X, 0.0, motion.SNAP); cmds.animate(card_id(ix), .Y, 0.0, motion.SNAP) }
 }
 
 pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
@@ -608,11 +867,30 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Cut => if s.screen == .Swipe { fling(mut s, .Cut, mut cmds) }
         .Keep => if s.screen == .Swipe { fling(mut s, .Keep, mut cmds) }
         .Undo => if s.screen == .Swipe {
-            if s.undo() is .Some(ix) { cmds.animate(card_id(ix), .X, 0.0, motion.SNAP) }
+            if s.undo() is .Some(ix) { cmds.animate(card_id(ix), .X, 0.0, motion.SNAP); cmds.animate(card_id(ix), .Y, 0.0, motion.SNAP) }
         }
         .Drag { dx } => if s.current() is .Some(ix) {
+            if s.lift != 0.0 { s.lift = 0.0; cmds.animate(card_id(ix), .Y, 0.0, motion.INSTANT) }
             s.drag = dx
             cmds.animate(card_id(ix), .X, dx, motion.INSTANT)
+        }
+        .Raise { dy } => if s.current() is .Some(ix) {
+            if s.drag != 0.0 { s.drag = 0.0; cmds.animate(card_id(ix), .X, 0.0, motion.INSTANT) }
+            s.lift = dy
+            cmds.animate(card_id(ix), .Y, -dy, motion.INSTANT)
+        }
+        .DropUp { dy } => if dy >= DECIDE_AT { put_off_card(mut s, mut cmds) } else { settle_back(mut s, mut cmds) }
+        .Later => if s.screen == .Swipe { put_off_card(mut s, mut cmds) }
+        .ShowLater => {
+            for it in mut s.items { it.later = false }
+            s.history = []
+            s.rebuild_queue()
+        }
+        .Split => if s.screen == .Swipe { s.split() }
+        .Sort => {
+            s.order = match s.order { .Biggest => .Oldest, .Oldest => .Newest, .Newest => .Biggest }
+            s.settings_unsaved = true
+            s.rebuild_queue()
         }
         .Drop { dx } => {
             if dx <= -DECIDE_AT { fling(mut s, .Cut, mut cmds) }
@@ -624,7 +902,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             let fresh = t > s.wheel_last_ns && t - s.wheel_last_ns > WHEEL_GAP_NS
             s.wheel_last_ns = t
             if fresh { s.wheel_locked = false }
-            if s.wheel_locked { return }
+            if s.wheel_locked || s.lift != 0.0 { return }
             let next = s.drag - dx
             if next <= -DECIDE_AT * 1.5 { s.wheel_locked = true; fling(mut s, .Cut, mut cmds) }
             else if next >= DECIDE_AT * 1.5 { s.wheel_locked = true; fling(mut s, .Keep, mut cmds) }
@@ -632,6 +910,21 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.drag = next
                 s.wheel_seq += 1
                 cmds.animate(card_id(ix), .X, next, motion.INSTANT)
+                cmds.after(std.time.millis(200), .WheelRest { seq: s.wheel_seq })
+            }
+        }
+        .WheelUp { dy, t } => {
+            let fresh = t > s.wheel_last_ns && t - s.wheel_last_ns > WHEEL_GAP_NS
+            s.wheel_last_ns = t
+            if fresh { s.wheel_locked = false }
+            // A sideways swipe is never quite level, so once the card moves sideways it stays that way.
+            if s.wheel_locked || s.drag != 0.0 { return }
+            let next = std.num.max<f32>(0.0, s.lift + dy)
+            if next >= DECIDE_AT * 1.5 { s.wheel_locked = true; put_off_card(mut s, mut cmds) }
+            else if s.current() is .Some(ix) {
+                s.lift = next
+                s.wheel_seq += 1
+                cmds.animate(card_id(ix), .Y, -next, motion.INSTANT)
                 cmds.after(std.time.millis(200), .WheelRest { seq: s.wheel_seq })
             }
         }
@@ -659,6 +952,29 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .MarkCopy { group, ix } => if group < s.copies.len() && s.copies[group].extra.contains(ix) {
             s.items[ix].verdict = if s.items[ix].verdict == .Cut { Verdict.Undecided } else { Verdict.Cut }
+            s.history = []
+            s.unsaved = true
+        }
+        .Alike => {
+            s.alike = s.find_alike()
+            if !s.alike.is_empty() { s.flying = .None; s.screen = .Alike }
+        }
+        .MarkAlike { ix } => if s.screen == .Alike && ix < s.items.len() {
+            s.items[ix].verdict = if s.items[ix].verdict == .Cut { Verdict.Undecided } else { Verdict.Cut }
+            s.history = []
+            s.unsaved = true
+        }
+        .CutOthers { group } => if s.screen == .Alike && group < s.alike.len() {
+            s.gore.fling(-1.0, true)
+            for k in 0..s.alike[group].all.len() {
+                let i = s.alike[group].all[k]
+                if k > 0 { s.items[i].verdict = .Cut } else if s.items[i].verdict == .Cut { s.items[i].verdict = .Undecided }
+            }
+            s.history = []
+            s.unsaved = true
+        }
+        .KeepGroup { group } => if s.screen == .Alike && group < s.alike.len() {
+            for i in s.alike[group].all { if s.items[i].verdict == .Cut { s.items[i].verdict = .Undecided } }
             s.history = []
             s.unsaved = true
         }
@@ -721,6 +1037,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
             // Small files first, so most of them are done early.
             s.mover.waiting.sort_by { a, b => a.item.size.cmp(b.item.size) }
+            s.tidy = true
             s.screen = .Finishing
         }
         .OpenTrash => s.jobs.push(.OpenTrash)
@@ -731,7 +1048,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.jobs.push(.PutBack)
         }
         .Recheck => {
-            for it in mut s.items { if it.verdict == .Keep && !it.leaving && !it.gone { it.verdict = .Undecided } }
+            for it in mut s.items { if it.verdict == .Keep && !it.leaving && !it.gone { it.verdict = .Undecided }; it.later = false }
             s.history = []
             s.unsaved = true
             s.screen = .Swipe
@@ -789,7 +1106,7 @@ pub fn encode(s: State) -> str {
 }
 
 /// The path in a saved line: everything after the third tab.
-priv fn saved_path(line: str) -> str {
+pub fn saved_path(line: str) -> str {
     let from: u64 = 0
     for _ in 0..3u64 {
         let at = line[from..line.len()].find("\t") catch { NotFound {} => return "" }
@@ -942,6 +1259,7 @@ pub fn State.reading(s: State) -> bool {
 
 pub fn encode_settings(s: State) -> str {
     let out: str = if s.gore.off { "blood\toff\n" } else { "blood\ton\n" }
+    out.push("sort\t${match s.order { .Biggest => "biggest", .Oldest => "oldest", .Newest => "newest" }}\n")
     for sp in s.spots { out.push("${if sp.deep { "scan+" } else { "scan" }}\t${sp.path}\n") }
     out
 }
@@ -949,6 +1267,8 @@ pub fn encode_settings(s: State) -> str {
 pub fn read_settings(mut s: State, text: str) {
     for line in text.lines() {
         if line == "blood\toff" { s.gore.off = true }
+        if line == "sort\toldest" { s.order = .Oldest }
+        if line == "sort\tnewest" { s.order = .Newest }
         if line.starts_with("scan\t/") { let _ = s.add_spot(line[5..line.len()].clone()) }
         if line.starts_with("scan+\t/") && s.add_spot(line[6..line.len()].clone()) { s.spots[s.spots.len() - 1].deep = true }
     }

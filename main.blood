@@ -12,7 +12,7 @@ pub fn busy(s: State) -> bool {
     if s.unsaved || s.rules_unsaved || s.settings_unsaved || s.log_unsaved || !s.jobs.is_empty() || s.recount || s.screen == .Finishing || s.screen == .Undoing { return true }
     for sp in s.spots { if sp.reach == .Reading && sp.answer.is_empty() { return true } }
     if s.screen == .Swipe {
-        for n in 0..AHEAD { if s.ahead(n) is .Some(ix) && pic_of(s.pics, ix) is .None { return true } }
+        for n in 0..AHEAD { if s.ahead(n) is .Some(ix) && ix < PACK && pic_of(s.pics, ix) is .None { return true } }
     }
     if s.thumbs.len() < MAX_THUMBS {
         for i in thumbs_wanted(s) { if pic_of(s.thumbs, i) is .None { return true } }
@@ -24,6 +24,12 @@ pub fn busy(s: State) -> bool {
 priv fn thumbs_wanted(s: State) -> Vec<u64> {
     if s.screen == .Review { return s.review.clone() }
     let out: Vec<u64> = []
+    // Folder cards show small pictures of what is inside: this card, the next one and the one flying off.
+    if s.screen == .Swipe {
+        for n in 0..2u64 { if s.ahead(n) is .Some(c) { for i in s.faces_of(c) { out.push(i) } } }
+        if s.flying is .Some(c) { for i in s.faces_of(c) { out.push(i) } }
+    }
+    if s.screen == .Alike { for g in s.alike { for i in g.all { out.push(i) } } }
     if s.screen == .Copies { for g in s.copies { out.push(g.keep) } }
     out
 }
@@ -60,7 +66,7 @@ priv fn drop_pics(mut pics: Vec<Pic>, keep: Vec<u64>, mut win: ui.Window) needs 
 pub fn do_jobs(p: Places, mut s: State) needs { std.sys.Process, std.sys.Fs, ui.desktop.Host } {
     let jobs = std.mem.take(mut s.jobs)
     for j in jobs { match j {
-        .Look { ix } => look(s.items[ix])
+        .Look { ix } => if ix >= PACK { open_folder(s.packs[ix - PACK].path) } else { look(s.items[ix]) }
         .OpenTrash => open_trash(p)
         .PutBack => start_undo(p, mut s)
         .Pick { slot } => pick_folder(mut s, slot)
@@ -88,8 +94,14 @@ pub fn pump(p: Places, mut s: State, mut l: Loader, mut win: ui.Window) -> bool
     // Cuts are quick and copies are slow, so the Trash always goes first.
     if s.to_trash.is_empty() && move_step(p, mut s) { changed = true }
     if s.looking_for_copies && s.screen != .Finishing && take_copies(mut s) { s.looking_for_copies = false; changed = true }
+    if s.tidy && s.screen != .Finishing && s.to_trash.is_empty() && !s.mover.running() { tidy_folders(p, mut s) }
     if spot_step(p, mut s) { changed = true }
-    if s.recount { s.recount = false; if start_copy_scan(p, mut s) { s.looking_for_copies = true } }
+    if s.looking_alike && s.screen != .Finishing && take_alike(mut s) { s.looking_alike = false; changed = true }
+    if s.recount {
+        s.recount = false
+        if start_copy_scan(p, mut s) { s.looking_for_copies = true }
+        if start_alike(p, mut s) { s.looking_alike = true }
+    }
     match s.screen {
         .Swipe => {
             let keep: Vec<u64> = []
@@ -97,9 +109,18 @@ pub fn pump(p: Places, mut s: State, mut l: Loader, mut win: ui.Window) -> bool
             for back in 1..4u64 { if s.history.len() >= back { keep.push(s.history[s.history.len() - back]) } }
             for n in 0..AHEAD { if s.ahead(n) is .Some(ix) { keep.push(ix) } }
             drop_pics(mut s.pics, keep, mut win)
-            if !s.thumbs.is_empty() { drop_pics(mut s.thumbs, [], mut win) }
+            let small = thumbs_wanted(s)
+            if !s.thumbs.is_empty() { drop_pics(mut s.thumbs, small, mut win) }
+            for ix in small {
+                if pic_of(s.thumbs, ix) is .Some(_) { continue }
+                let thumbs = std.mem.take(mut s.thumbs)
+                let got = fetch(p, s, ix, 420, mut thumbs, mut l, mut win)
+                s.thumbs = move thumbs
+                if got { changed = true; break }
+            }
             for n in 0..AHEAD {
                 let .Some(ix) = s.ahead(n) else { break }
+                if ix >= PACK { continue }
                 if pic_of(s.pics, ix) is .Some(_) { continue }
                 let pics = std.mem.take(mut s.pics)
                 let got = fetch(p, s, ix, 1200, mut pics, mut l, mut win)
@@ -107,7 +128,7 @@ pub fn pump(p: Places, mut s: State, mut l: Loader, mut win: ui.Window) -> bool
                 if got { changed = true; break }
             }
         }
-        .Review | .Copies => {
+        .Review | .Copies | .Alike => {
             if !s.pics.is_empty() { drop_pics(mut s.pics, [], mut win) }
             let started: u64 = 0
             for ix in thumbs_wanted(s) {
@@ -136,7 +157,7 @@ pub fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     })
     if busy(s) { sh.every("pump", std.time.millis(30), .Tick) }
     else if s.mover.running() || s.reading() { sh.every("pump", std.time.millis(100), .Tick) }
-    else if s.looking_for_copies { sh.every("pump", std.time.millis(250), .Tick) }
+    else if s.looking_for_copies || s.looking_alike { sh.every("pump", std.time.millis(250), .Tick) }
     let ms = s.gore.every_ms().to_i64()
     if ms > 0 { sh.every("blood", std.time.millis(ms), .Tick) }
     sh.on_change { info => .Focus { on: info.focused } }
@@ -148,12 +169,13 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         if copies_cli() is .Some(code) { return code }
         if scan_cli() is .Some(code) { return code }
         if undo_cli() is .Some(code) { return code }
+        if similar_cli() is .Some(code) { return code }
         let p = places() catch { std.sys.IoError { path, .. } => {
             std.sys.Stdio.eprintln("Bleedout can't write to $path")
             return 1
         } }
         let s = load(p)
-        s.looking_for_copies = start_copy_scan(p, mut s)
+        s.recount = true
         s.gore.calm = reduce_motion()
         let l = Loader {}
         let r = ui.app.Runner.open<ui.app.Main, Msg>()

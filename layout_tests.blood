@@ -90,6 +90,50 @@ priv fn screens() -> Vec<State> {
     aside.trashed = 12
     aside.trashed_bytes = 5_000_000
     out.push(move aside)
+    // Folder cards, with and without pictures, being dragged up, and the empty pile when everything is put off.
+    let pack = crowded()
+    pack.downloads = "/dl"
+    pack.spots = [Spot { path: "/dl", deep: true, reach: .Ready }]
+    for i in 0..pack.items.len() { let it = pack.items[i].clone(); it.path = "/dl/A very long folder name that came out of a zip file from some web site number ${i % 3} final version/${it.name}"; it.added = true; it.source = .Downloads; it.verdict = .Undecided; pack.items[i] = move it }
+    pack.set_dest("png", "/x/Some Other Folder")
+    pack.rebuild_queue()
+    out.push(pack.clone())
+    let plain = pack.clone()
+    for i in 0..plain.items.len() { let it = plain.items[i].clone(); it.name = "thing $i.ext$i"; plain.items[i] = move it }
+    plain.rules = []
+    plain.lift = 90.0
+    plain.mover.total = 1231
+    plain.mover.waiting = [Move { item: plain.items[0].clone(), dest: "/x" }]
+    out.push(move plain)
+    for _ in 0..3u64 { on(mut pack, .Later, mut c) }
+    pack.flying = .None
+    out.push(move pack)
+    // Undo: under way, done, partly done, and the row in Settings.
+    let gone: Vec<Gone> = []
+    for it in crowded().items { gone.push(Gone { verdict: .Cut, size: it.size, mtime: 1, from: it.path.clone(), to: "/t" }) }
+    let back = crowded()
+    back.log = gone.clone()
+    back.screen = .Undoing
+    out.push(back.clone())
+    back.screen = .Done
+    back.trashed = 40
+    out.push(back.clone())
+    back.undo_note = "1200 files back, 40 files could not be put back"
+    out.push(back.clone())
+    on(mut back, .Folders, mut c)
+    out.push(back.clone())
+    back.log = []
+    back.screen = .Done
+    out.push(move back)
+    // Similar photos, with a set that needs two rows, before and after cutting.
+    let looks = crowded()
+    for i in 0..looks.items.len() { looks.items[i].alike = if i < 11 { 1 } else { i / 3 }; looks.items[i].twin = 0; looks.items[i].pixels = 48_000_000; looks.items[i].crisp = i; looks.items[i].verdict = .Undecided }
+    looks.rebuild_queue()
+    out.push(looks.clone())
+    on(mut looks, .Alike, mut c)
+    out.push(looks.clone())
+    on(mut looks, .CutOthers { group: 0 }, mut c)
+    out.push(move looks)
     let done = crowded()
     done.screen = .Done
     done.mover.moved = 11
@@ -132,7 +176,7 @@ test "nothing runs off the sides or bottom of the window" {
         for s0 in screens() {
             let s = s0.clone()
             let w = settled(mut s, size.0, size.1)
-            let scrolls = s.screen == .Review || s.screen == .Folders || s.screen == .Copies
+            let scrolls = s.screen == .Review || s.screen == .Folders || s.screen == .Copies || s.screen == .Alike
             for i in 0..w.slab.shown.id.len() {
                 let r = w.slab.shown.presented[i]
                 if r.w <= 0.0 { continue }

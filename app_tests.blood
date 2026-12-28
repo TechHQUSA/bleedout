@@ -89,6 +89,16 @@ test "the card stays put when the review button appears" {
     assert before.x == after.x && before.y == after.y && before.h == after.h
 }
 
+/// Searches these files for twins with nothing remembered.
+priv fn group_copies(paths: Vec<str>) -> str needs { std.sys.Fs } {
+    let list: str = ""
+    for x in paths {
+        let st = std.sys.Fs.stat(x) catch { std.sys.IoError { .. } => { list.push("5\t1\t1\t$x\n"); continue } }
+        if st.len > 0 { list.push("${st.len}\t${st.modified.ns}\t${st.inode}\t$x\n") }
+    }
+    find_twins(list, "/nowhere/at/all")
+}
+
 /// Runs the real copy script on one file and returns what it reported.
 priv fn run_move(home: str, dest: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let p = Places { home: home.clone(), data: home.clone(), previews: home.clone() }

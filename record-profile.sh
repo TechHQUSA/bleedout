@@ -24,8 +24,8 @@ x = '<model><resources><object id="1"><mesh><vertices>' + ''.join('<vertex x="%f
 x += '</vertices><triangles>' + ''.join('<triangle v1="%d" v2="%d" v3="%d"/>' % t for t in T)
 x += '</triangles></mesh></object></resources><build><item objectid="1"/></build></model>'
 with zipfile.ZipFile(O+'t.3mf', 'w', zipfile.ZIP_DEFLATED) as z: z.writestr('3D/3dmodel.model', x)
-for i in range(3): open(O+'same%d' % i, 'wb').write(b'bleedout'*1000000)
-open(O+'list', 'w').write(''.join(O+'same%d\n' % i for i in range(3)))
+for i in range(3): open(O+'same%d' % i, 'wb').write(b'bleed'*1000000)
+open(O+'list', 'w').write(''.join('5000000\t1\t%d\t%ssame%d\n' % (i, O, i) for i in range(3)))
 P
 mkdir "$W/raw"
 for e in main bench.main; do
@@ -33,7 +33,7 @@ for e in main bench.main; do
 done
 "$W/main" --render "$W/t.stl" "$W/o.png"
 "$W/main" --render "$W/t.3mf" "$W/o.png"
-"$W/main" --copies "$W/list" "$W/out"
+"$W/main" --copies "$W/list" "$W/out" "$W/memory"
 "$W/bench.main"
 xcrun llvm-profdata merge -sparse -o assets/bleedout.profdata "$W"/raw/*.profraw
 echo "Recorded assets/bleedout.profdata"

@@ -1,0 +1,92 @@
+/// Photos that look alike: what matches, what must not, and which one is the best.
+namespace bleedout
+
+/// A made-up photo: a bright round thing on a dark ground, moved by `dx`, blurred by drawing it softer.
+priv fn scene(dx: f32, light: f32, soft: f32, mark: bool) -> image.Image {
+    let px: Vec<u8> = []
+    for y in 0..240u64 {
+        for x in 0..320u64 {
+            let ax = x.to_f32() - 150.0 - dx
+            let ay = y.to_f32() - 120.0
+            let d = std.f32.sqrt(ax * ax + ay * ay)
+            let k = ui.clamp01((70.0 - d) / soft + 0.5)
+            let c = 40.0 + k * 170.0 * light + x.to_f32() * 0.1
+            let n = if mark && x > 230 && x < 290 && y > 160 && y < 220 { 235.0 } else { c }
+            px.push(n.to_u8()); px.push((n * 0.8).to_u8()); px.push((n * 0.6).to_u8()); px.push(255)
+        }
+    }
+    image.Image { w: 320, h: 240, pixels: px }
+}
+
+priv fn seen_as(img: image.Image) -> Look { look_of(img, 4000, 3000) ?? Look { grey: [], tint: [], w: 1, h: 1, crisp: 0 } }
+
+test "a second shot of the same thing matches, and a changed scene does not" {
+    let a = seen_as(scene(0.0, 1.0, 2.0, false))
+    assert alike(a, seen_as(scene(3.0, 0.97, 2.0, false)))
+    // Something new in the corner: this is another photo, however alike the rest is.
+    assert !alike(a, seen_as(scene(0.0, 1.0, 2.0, true)))
+    assert !alike(a, seen_as(scene(60.0, 1.0, 2.0, false)))
+    let tall = seen_as(scene(0.0, 1.0, 2.0, false))
+    tall.w = 3000
+    tall.h = 4000
+    assert !alike(a, tall)
+}
+
+test "empty walls and white pages match nothing" {
+    let flat = seen_as(image.Image { w: 64, h: 64, pixels: Vec.filled<u8>(64 * 64 * 4, 250) })
+    assert !alike(flat, flat)
+}
+
+test "the crisper of two shots wins, unless the other has far more pixels" {
+    let sharp = seen_as(scene(0.0, 1.0, 2.0, false))
+    let soft = seen_as(scene(1.0, 1.0, 14.0, false))
+    assert sharp.crisp > soft.crisp && alike(sharp, soft)
+    let s = State {}
+    for k in 0..4u64 { s.items.push(Item { path: "/p/$k.jpg", name: "$k.jpg", size: 100 + k, mtime: 1, inode: k, source: .Folder }) }
+    s.read_alike("3\t4000\t3000\t50\t/p/0.jpg\n3\t4000\t3000\t90\t/p/1.jpg\n3\t1000\t750\t400\t/p/2.jpg\n")
+    let g = s.find_alike()
+    assert g.len() == 1 && g[0].all == [1, 0, 2]
+}
+
+test "cutting all but the best leaves one, and can be taken back" {
+    let s = State {}
+    for k in 0..5u64 { s.items.push(Item { path: "/p/$k.jpg", name: "$k.jpg", size: 100, mtime: 1, inode: k, source: .Folder, alike: if k < 3 { 1 } else { 2 }, crisp: 9 - k }) }
+    // Two identical files in one set count once.
+    s.items[3].twin = 7
+    s.items[4].twin = 7
+    s.rebuild_queue()
+    let c = ui.Cmds.new<Msg>()
+    on(mut s, .Alike, mut c)
+    assert s.screen == .Alike && s.alike.len() == 1 && s.alike_left(s.alike) == 1
+    on(mut s, .CutOthers { group: 0 }, mut c)
+    assert s.items[0].verdict == .Undecided && s.count(.Cut) == 2 && s.alike_left(s.alike) == 0
+    on(mut s, .KeepGroup { group: 0 }, mut c)
+    assert s.count(.Cut) == 0
+    on(mut s, .MarkAlike { ix: 1 }, mut c)
+    assert s.count(.Cut) == 1 && s.alike_stays(s.alike[0]) == 2
+}
+
+test "only camera photos are compared, never screenshots or drawings" {
+    let s = State {}
+    for n in ["a.jpg", "b.HEIC", "label.png", "Screenshot 1.jpg", "notes.txt"] { s.items.push(Item { path: "/p/$n", name: n.clone(), size: 50_000, mtime: 1, inode: 1, source: if is_screenshot(n) { .Screenshots } else { .Folder } }) }
+    s.items.push(Item { path: "/p/tiny.jpg", name: "tiny.jpg", size: 900, mtime: 1, inode: 1, source: .Folder })
+    assert s.photos().lines().len() == 2
+}
+
+test "looks are remembered, so a photo is opened once" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
+        let home = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.write("$home/a.jpg", image.jpeg_encode(scene(0.0, 1.0, 2.0, false), 90) catch { _ => [] })?
+        std.sys.Fs.write("$home/b.jpg", image.jpeg_encode(scene(2.0, 1.0, 9.0, false), 90) catch { _ => [] })?
+        std.sys.Fs.write("$home/c.jpg", image.jpeg_encode(scene(0.0, 1.0, 2.0, true), 90) catch { _ => [] })?
+        std.sys.write_text("$home/bad.jpg", "not a photo")?
+        let list: str = ""
+        for n in ["a", "b", "c", "bad"] { list.push("1\t1\t1\t$home/$n.jpg\n") }
+        let first = find_similar(list, "$home/mem.tsv", "$home/x.png")
+        assert first.lines().len() == 2 && first.contains("\t320\t240\t") && first.contains("a.jpg") && first.contains("b.jpg")
+        for n in ["a", "b", "c", "bad"] { std.sys.Fs.remove("$home/$n.jpg")? }
+        assert find_similar(list, "$home/mem.tsv", "$home/x.png") == first
+    }
+}
