@@ -145,37 +145,73 @@ priv fn read_look(f: Vec<str>) -> Option<Look> {
     .Some(Look { grey, tint, w: std.num.parse_u32(f[0]) ?? 1, h: std.num.parse_u32(f[1]) ?? 1, crisp: std.num.parse_u64(f[2]) ?? 0 })
 }
 
-/// Groups photos that look alike. `list` has size, date, inode and path on each line. The answer has a line for each
-/// photo in a group: group number, width, height, crispness and path.
-pub fn find_similar(list: str, memory: str, scratch: str) -> str needs { std.sys.Fs, std.sys.Process } {
-    let old: Map<str, str> = Map.new()
+/// Photos opened at the same time. Four leaves most of the Mac free.
+const WORKERS: u64 = 4
+/// Fewer new photos than this are quicker to open right here.
+const SPREAD_AT: u64 = 8
+
+/// What is known about photos: from the list line of a photo to its look.
+priv fn read_notes(memory: str, mut into: Map<str, str>) needs { std.sys.Fs } {
     for line in (std.sys.Fs.read_text(memory) ?? "").lines() {
         let f = line.split("\t")
         if f.len() < 9 { continue }
         let head = "${f[0]}\t${f[1]}\t${f[2]}\t${f[3]}\t${f[4]}"
-        if line.len() > head.len() + 1 { old.insert(line[head.len() + 1..line.len()].clone(), head) }
+        if line.len() > head.len() + 1 { into.insert(line[head.len() + 1..line.len()].clone(), head) }
     }
-    let files = list.lines()
-    let looks: Vec<Option<Look>> = []
-    let saved = std.perf.now_ns()
-    let started = saved
+}
+
+/// Notes this version can't read are made again. "0" means the photo itself could not be opened, so it isn't tried again.
+priv fn is_known(note: str) -> bool { note.starts_with("0\t0\t") || read_look(note.split("\t")) is .Some(_) }
+
+/// Opens every photo in `files` that has no note yet, one after the other, and saves the notes along the way.
+pub fn learn(files: Vec<str>, memory: str, scratch: str, mut notes: Map<str, str>) needs { std.sys.Fs, std.sys.Process } {
+    let started = std.perf.now_ns()
+    let saved = started
     let fresh = false
     for f in files {
-        let l: Option<Look> = .None
-        let have = old.lookup(f) ?? ""
-        l = read_look(have.split("\t"))
-        // Notes this version can't read are made again. "0" means the photo itself could not be opened.
-        if l is .Some(_) || have.starts_with("0\t0\t") {}
-        else if std.perf.now_ns() - started < OPEN_NS {
-            l = open_photo(saved_path(f), scratch)
-            // A photo that can't be opened is remembered too, or it would be tried again every time.
-            old.insert(f.clone(), match l { .Some(x) => encode_look(x), .None => "0\t0\t0\t-\t-" })
-            fresh = true
-            if std.perf.now_ns() - saved > 5_000_000_000 { keep_looks(memory, old, files); saved = std.perf.now_ns() }
-        }
-        looks.push(l)
+        if is_known(notes.lookup(f) ?? "") { continue }
+        if std.perf.now_ns() - started > OPEN_NS { break }
+        notes.insert(f.clone(), match open_photo(saved_path(f), scratch) { .Some(x) => encode_look(x), .None => "0\t0\t0\t-\t-" })
+        fresh = true
+        if std.perf.now_ns() - saved > 5_000_000_000 { keep_looks(memory, notes, files); saved = std.perf.now_ns() }
     }
-    if fresh { keep_looks(memory, old, files) }
+    if fresh { keep_looks(memory, notes, files) }
+}
+
+/// Deals the new photos out to a few copies of this program. Each writes its own notes next to `memory`, so notes from
+/// a search that was cut short are still there the next time.
+priv fn spread(todo: Vec<str>, memory: str, me: str) needs { std.sys.Fs, std.sys.Process } {
+    let hands: Vec<str> = []
+    for _ in 0..WORKERS { hands.push("") }
+    for i in 0..todo.len() { hands[i % WORKERS].push("${todo[i]}\n") }
+    let c = std.sys.command("/bin/sh")
+    c.args = ["-c", r#"me="$1"; m="$2"; shift 2; for k in "$@"; do /usr/bin/nice -n 10 "$me" --looks "$m.list$k" "$m.part$k" </dev/null >/dev/null 2>&1 & done; wait"#, "sh", me.clone(), memory.clone()]
+    for k in 0..WORKERS {
+        if (try std.sys.write_text("$memory.list$k", hands[k])).is_ok() { c.args.push("$k") }
+    }
+    let _: Option<std.sys.Output> = try std.sys.Process.run(c)
+}
+
+/// Groups photos that look alike. `list` has size, date, inode and path on each line. The answer has a line for each
+/// photo in a group: group number, width, height, crispness and path. `me` is this program, to start workers with;
+/// when it is empty, everything happens here.
+pub fn find_similar(list: str, memory: str, scratch: str, me: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let notes: Map<str, str> = Map.new()
+    read_notes(memory, mut notes)
+    for k in 0..WORKERS { read_notes("$memory.part$k", mut notes) }
+    let files = list.lines()
+    let todo: Vec<str> = []
+    for f in files { if !is_known(notes.lookup(f) ?? "") { todo.push(f.clone()) } }
+    if !me.is_empty() && todo.len() >= SPREAD_AT {
+        spread(todo, memory, me)
+        for k in 0..WORKERS { read_notes("$memory.part$k", mut notes) }
+        keep_looks(memory, notes, files)
+    } else { learn(files, memory, scratch, mut notes) }
+    for k in 0..WORKERS {
+        for x in ["list", "part"] { if std.sys.Fs.exists("$memory.$x$k") ?? false { let _ = try std.sys.Fs.remove("$memory.$x$k") } }
+    }
+    let looks: Vec<Option<Look>> = []
+    for f in files { looks.push(read_look((notes.lookup(f) ?? "").split("\t"))) }
     // Each photo is compared with the first of each group, so a chain of small changes can't join two different photos.
     let firsts: Vec<u64> = []
     let group: Vec<u64> = []
@@ -212,10 +248,16 @@ priv fn keep_looks(memory: str, looks: Map<str, str>, files: Vec<str>) needs { s
     let _ = try std.sys.write_text(memory, out)
 }
 
-/// `Bleedout --similar LIST OUT MEMORY`. Returns `.None` when these arguments are not for this.
+/// `Bleedout --similar LIST OUT MEMORY` and `Bleedout --looks LIST NOTES`, which is one of its workers.
+/// Returns `.None` when these arguments are not for this.
 pub fn similar_cli() -> Option<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let a = std.os.args()
+    if a.len() == 3 && a[0] == "--looks" {
+        let notes: Map<str, str> = Map.new()
+        learn((std.sys.Fs.read_text(a[1]) ?? "").lines(), a[2], "${a[2]}.png", mut notes)
+        return .Some(0)
+    }
     if a.len() != 4 || a[0] != "--similar" { return .None }
-    let text = find_similar(std.sys.Fs.read_text(a[1]) ?? "", a[3], "${a[2]}.png")
+    let text = find_similar(std.sys.Fs.read_text(a[1]) ?? "", a[3], "${a[2]}.png", std.sys.Process.self_path() ?? "")
     if (try std.sys.write_text(a[2], text)).is_ok() { .Some(0) } else { .Some(1) }
 }

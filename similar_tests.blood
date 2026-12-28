@@ -95,12 +95,40 @@ test "looks are remembered, so a photo is opened once" {
         std.sys.write_text("$home/bad.jpg", "not a photo")?
         let list: str = ""
         for n in ["a", "b", "c", "bad"] { list.push("1\t1\t1\t$home/$n.jpg\n") }
-        let first = find_similar(list, "$home/mem.tsv", "$home/x.png")
+        let first = find_similar(list, "$home/mem.tsv", "$home/x.png", "")
         assert first.lines().len() == 2 && first.contains("\t320\t240\t") && first.contains("a.jpg") && first.contains("b.jpg")
         // Damaged notes are made again.
         std.sys.write_text("$home/mem.tsv", "320\t240\t9\tabcd\tef\t1\t1\t1\t$home/a.jpg\n")?
-        assert find_similar(list, "$home/mem.tsv", "$home/x.png") == first
+        assert find_similar(list, "$home/mem.tsv", "$home/x.png", "") == first
         for n in ["a", "b", "c", "bad"] { std.sys.Fs.remove("$home/$n.jpg")? }
-        assert find_similar(list, "$home/mem.tsv", "$home/x.png") == first
+        assert find_similar(list, "$home/mem.tsv", "$home/x.png", "") == first
+    }
+}
+
+test "workers share the new photos, and the answer is the same as without them" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleedout")?
+        let home = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let list: str = ""
+        for k in 0..10u64 {
+            std.sys.Fs.write("$home/$k.jpg", image.jpeg_encode(scene(if k % 2 == 0 { 0.0 } else { 80.0 }, 1.0, 2.0 + k.to_f32(), false), 90) catch { _ => [] })?
+            list.push("1\t1\t$k\t$home/$k.jpg\n")
+        }
+        let alone = find_similar(list, "$home/a.tsv", "$home/x.png", "")
+        assert alone.lines().len() == 10
+        // A stand-in worker: it looks its photos up in the notes above, and says that it was here.
+        std.sys.write_text("$home/worker", "#!/bin/sh\necho x >> '$home/calls'\n[ -s \"$$2\" ] || exit 1\ngrep -F -f \"$$2\" '$home/a.tsv' > \"$$3\"\n")?
+        let ch = std.sys.command("/bin/chmod")
+        ch.args = ["+x", "$home/worker"]
+        let _: Option<std.sys.Output> = try std.sys.Process.run(ch)
+        assert find_similar(list, "$home/b.tsv", "$home/x.png", "$home/worker") == alone
+        assert std.sys.Fs.read_text("$home/calls")?.lines().len() == 4
+        assert std.sys.Fs.read_text("$home/b.tsv")?.lines().len() == 10 && !std.sys.Fs.exists("$home/b.tsv.part0")? && !std.sys.Fs.exists("$home/b.tsv.list3")?
+        // Nothing new: no workers. Notes left by a search that was cut short count too.
+        assert find_similar(list, "$home/b.tsv", "$home/x.png", "$home/worker") == alone
+        std.sys.Fs.rename("$home/b.tsv", "$home/b.tsv.part2")?
+        assert find_similar(list, "$home/b.tsv", "$home/x.png", "$home/worker") == alone
+        assert std.sys.Fs.read_text("$home/calls")?.lines().len() == 4
     }
 }
